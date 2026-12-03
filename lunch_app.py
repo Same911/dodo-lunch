@@ -1,0 +1,1818 @@
+import os
+import re
+import sys
+import json
+import time
+import queue
+import ctypes
+import subprocess
+import threading
+import tkinter as tk
+import customtkinter as ctk
+import gspread
+import requests
+from datetime import datetime, timedelta, timezone
+from google.auth.transport.requests import AuthorizedSession, Request
+from google.oauth2 import service_account
+from google.oauth2.credentials import Credentials
+
+APP_VERSION = "Сборка v33"
+print(APP_VERSION)
+
+BASE_DIR = (os.path.dirname(sys.executable)
+            if getattr(sys, "frozen", False)
+            else os.path.dirname(os.path.abspath(__file__)))
+
+SHEET_KEY = "1xkA67lom69TTc0s7-61mqj-UhHY34mOZA1s0i5wAyjk"
+SHEETS_API = f"https://sheets.googleapis.com/v4/spreadsheets/{SHEET_KEY}"
+KEY_FILE = os.path.join(BASE_DIR, "service_key.json")
+TOKEN_CACHE_FILE = os.path.join(BASE_DIR, "token_cache.json")
+ICON_PATH = os.path.join(getattr(sys, "_MEIPASS", BASE_DIR), "icon.ico")
+
+# Пример: "https://github.com/USERNAME/REPO/releases/latest/download/version.json"
+# или "https://raw.githubusercontent.com/USERNAME/REPO/main/version.json"
+UPDATE_MANIFEST_URL = "https://github.com/Same911/dodo-lunch/releases/latest/download/version.json"
+
+SCOPES = [
+    "https://www.googleapis.com/auth/spreadsheets",
+]
+
+# Отделяем окно на панели задач от стандартной иконки Python
+if sys.platform == "win32":
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("dodo.lunch.app")
+    except Exception:
+        pass
+
+# ---------- НАСТРАИВАЕМЫЕ ПРАВИЛА ----------
+CUTOFF_HOUR = 7            # рабочий день живёт с 7:00 до 7:00
+MAX_CODES_PER_DAY = 1      # сколько кодов положено за рабочий день
+HISTORY_LIMIT = 15         # сколько последних выдач показывать в истории
+STATUS_TTL_MS = 4000       # сколько мс висит статусное сообщение
+HTTP_TIMEOUT_SEC = 4       # таймаут одного запроса к Google API (дальше ретрай)
+# -------------------------------------------
+
+# ---------- ПАЛИТРА DODO IS (LIGHT) ----------
+BG          = "#F3F4F6"    # светло-серый фон окна
+CARD        = "#FFFFFF"    # чисто белые карточки
+INPUT       = "#F9FAFB"    # фон выпадающего списка
+INPUT_HV    = "#E5E7EB"    # наведение на серые элементы
+BORDER      = "#E2E4E8"    # тонкая серая рамка
+BLUE        = "#1677FF"    # фирменный синий (как «Открыть смену»)
+BLUE_HV     = "#0958D9"    # синий при наведении
+DODO        = "#FF6900"    # оранжевый акцент DODO IS
+DANGER_BG   = "#FFF1F2"    # мягкий красный фон отмены
+DANGER_HV   = "#FFE4E6"    # наведение на отмену
+DANGER_TEXT = "#E11D48"    # текст и рамка отмены
+TEXT        = "#18181B"    # основной тёмный текст
+MUTED       = "#9CA3AF"    # приглушённый серый текст (дата, подписи)
+SUCCESS     = "#16A34A"    # зелёный статус
+# ---------------------------------------------
+
+# ---------- ШРИФТЫ ----------
+FONT_FAMILY = "Segoe UI"
+F_LOGO   = (FONT_FAMILY, 13, "bold")
+F_TITLE  = (FONT_FAMILY, 20, "bold")
+F_DATE   = (FONT_FAMILY, 20)
+F_LABEL  = (FONT_FAMILY, 11, "bold")
+F_ROW    = (FONT_FAMILY, 13)
+F_BUTTON = (FONT_FAMILY, 13, "bold")
+F_SMALL  = (FONT_FAMILY, 12)
+F_HINT   = (FONT_FAMILY, 11)
+F_CODE   = ("Consolas", 28, "bold")
+# ----------------------------
+
+CAT_SHEET = {"Сотрудник": "Сотрудники", "Курьер": "Курьеры"}
+JOURNAL_HEADER = ["Категория", "Фамилия", "Имя", "Код", "Выдан", "Рабочий день"]
+
+DAYS_RU = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
+MONTHS_RU = [
+    "", "января", "февраля", "марта", "апреля", "мая", "июня",
+    "июля", "августа", "сентября", "октября", "ноября", "декабря"
+]
+
+
+def today_str():
+    now = datetime.now()
+    return f"{DAYS_RU[now.weekday()]}, {now.day} {MONTHS_RU[now.month]}"
+
+
+def apply_icon(win):
+    if os.path.exists(ICON_PATH):
+        try:
+            win.iconbitmap(ICON_PATH)
+        except Exception:
+            pass
+
+
+INFO_MEMO = """ПАМЯТКА ДЛЯ УПРАВЛЯЮЩИХ
+
+КАК УСТРОЕНА СИСТЕМА
+
+1. Менеджер в программе выдаёт промокод человеку.
+2. Программа отмечает код как «выдан» на листе «Коды»
+   и пишет строку в «Журнал».
+3. Лист «Сотрудники» — люди, лист «Курьеры» — курьеры,
+   лист «Журнал» — вся история выдач.
+
+РЕГУЛЯРНЫЕ ДЕЙСТВИЯ
+
+1. Добавить новые коды: на листе «Коды» впишите новые
+   промокоды под существующими, в первую колонку.
+   В соседних ячейках ничего не заполняйте.
+
+2. Посмотреть расход: на листе «Коды» строки с пометкой
+   «выдан» — сколько и кому выдано. Лист «Журнал» —
+   полная история по дням.
+
+3. Отменить выдачу: зашли на лист «Коды», нашли промокод,
+   стёрли в его строке все записи справа от кода.
+   Всё — код свободен. В программе отмена тоже есть:
+   кнопка «История выдач», у нужной строки кнопка «вернуть».
+
+4. Добавить человека: впишите фамилию и имя в две колонки
+   новой строки на листе «Сотрудники» или «Курьеры»,
+   затем нажмите «Обновить» в программе — список подтянется.
+
+ВАЖНО: отменяйте только коды, которые ещё не использовали.
+Отмена освобождает код в таблице, но использованный
+промокод уже не вернуть.
+
+ЧАСТЫЕ ПРОБЛЕМЫ
+
+- Лимит считается по рабочему дню. Выдача ночью, до 01:00,
+  относится к предыдущему дню.
+
+- «Промокод сегодня уже выдан» — человек уже получал код
+  в этом рабочем дне. Если нужно выдать ещё — удалите
+  его строку из «Журнала».
+
+- «Свободные коды закончились» — пришло время пополнить
+  лист «Коды» новой партией, затем нажмите «Обновить»
+  в программе.
+
+- Человека нет в списке — добавьте на его лист
+  в таблице и нажмите «Обновить» в программе.
+"""
+
+MEMO_TEXT = """ПАМЯТКА МЕНЕДЖЕРУ
+
+1. Выбери вкладку: Сотрудник или Курьер.
+
+2. Выбери человека из списка. Список редактировать нельзя —
+если человека нет, сообщи управляющему.
+
+3. Нажми «Выдать промокод». Код появится крупными буквами —
+сфотографируй его на телефон.
+
+4. Один промокод на человека в день. «Промокод сегодня уже
+выдан» — человек уже получал код сегодня. Это защита,
+а не ошибка, ничего делать не надо.
+
+5. Выдал не тому человеку? Сразу после выдачи нажми
+«Отменить выдачу» под кодом или открой «История выдач»
+и нажми «Вернуть» у нужной строки — код снова свободен.
+
+6. Сменил человека или вкладку — код, кнопка отмены и надпись
+о последней выдаче сразу пропадают с экрана, чтобы не
+перепутать выдачи. Отменить предыдущую выдачу можно
+через «История выдач».
+
+7. «Свободные коды закончились» или человека нет в списке —
+сообщи управляющему. Он всё поправит, а ты после его ответа
+нажми «Обновить данные» в программе.
+
+8. Окно двигается за любую свободную область — за кнопки,
+вкладки и список двигать нельзя. Кнопка «—» сворачивает
+окно в панель задач, крестик закрывает. Если окно потерялось —
+Ctrl+Alt+L вернёт его с любого места.
+"""
+
+TOOLTIP_TEXT = """ШПАРГАЛКА
+
+Выдать код: выбери человека → «Выдать промокод»
+→ сфотографируй код.
+
+Ошибся: «Отменить выдачу» под кодом (сразу
+после выдачи) или «История выдач» → «Вернуть».
+
+Сменил человека — старый код сам пропадает
+с экрана.
+
+«Уже выдан сегодня» — так и надо: один код
+на человека в день.
+
+Кода нет / человека нет / что-то сломалось —
+звони управляющему, потом нажми «Обновить данные».
+
+Окно потерялось — Ctrl+Alt+L."""
+
+# ---------- ПОДКЛЮЧЕНИЕ К ТАБЛИЦЕ И ОЧЕРЕДЬ ЗАПИСИ ----------
+api_session = None
+_token_exp_ts = 0.0
+_session_lock = threading.Lock()
+
+sh = None
+ws_cache = {}
+_sh_lock = threading.Lock()
+_ready = threading.Event()
+_init_busy = False
+_init_lock = threading.Lock()
+state = {"Сотрудники": [], "Курьеры": [], "Коды": [], "Журнал": []}
+
+write_queue = queue.Queue()
+_writes_lock = threading.Lock()
+_pending_writes = 0
+_issue_busy = False
+_last_issued_person = None
+
+_app_update_busy = False
+_app_update_lock = threading.Lock()
+_pending_update = None  # {"version": str, "exe_url": str}
+
+
+def _parse_version_num(ver_str):
+    m = re.search(r"(\d+)", str(ver_str or ""))
+    return int(m.group(1)) if m else 0
+
+
+def _read_manifest(manifest_url):
+    url = manifest_url.strip()
+    if url.lower().startswith("file://"):
+        local_path = url[7:].lstrip("/")
+        with open(local_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    if os.path.exists(url):
+        with open(url, "r", encoding="utf-8") as f:
+            return json.load(f)
+    resp = requests.get(url, timeout=HTTP_TIMEOUT_SEC)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def show_update_button(remote_ver):
+    try:
+        label = f"Обновить программу ({remote_ver})" if remote_ver else "Обновить программу"
+        btn_app_update.configure(state="normal", text=label)
+        if not btn_app_update.winfo_ismapped():
+            btn_app_update.pack(fill="x", padx=18, pady=(2, 4))
+    except tk.TclError:
+        pass
+
+
+def hide_update_button():
+    try:
+        btn_app_update.pack_forget()
+    except tk.TclError:
+        pass
+
+
+def check_for_updates_background():
+    global _pending_update
+    if not getattr(sys, "frozen", False) or not UPDATE_MANIFEST_URL.strip():
+        return
+    try:
+        data = _read_manifest(UPDATE_MANIFEST_URL)
+        remote_ver = str(data.get("version") or data.get("tag_name") or "").strip()
+        exe_url = str(
+            data.get("exe_url") or data.get("download_url") or data.get("browser_download_url") or ""
+        ).strip()
+        if not exe_url:
+            return
+        if _parse_version_num(remote_ver) > _parse_version_num(APP_VERSION):
+            _pending_update = {"version": remote_ver, "exe_url": exe_url}
+            app.after(0, lambda v=remote_ver: show_update_button(v))
+        else:
+            _pending_update = None
+            app.after(0, hide_update_button)
+    except Exception:
+        pass
+
+
+def _launch_exe_replacement(new_exe_path, target_exe_path):
+    prev_exe_path = os.path.splitext(target_exe_path)[0] + "_prev.exe"
+    bat_path = os.path.join(os.environ.get("TEMP", BASE_DIR), "dodo_lunch_update.bat")
+    pid = os.getpid()
+
+    bat_lines = [
+        "@echo off",
+        "chcp 65001 >nul",
+        ":wait_pid",
+        f'tasklist /FI "PID eq {pid}" 2>nul | find /I "{pid}" >nul',
+        "if not errorlevel 1 (",
+        "    timeout /t 1 /nobreak >nul",
+        "    goto wait_pid",
+        ")",
+        "timeout /t 1 /nobreak >nul",
+        f'if exist "{prev_exe_path}" del /f /q "{prev_exe_path}"',
+        f'if exist "{target_exe_path}" move /y "{target_exe_path}" "{prev_exe_path}" >nul',
+        f'move /y "{new_exe_path}" "{target_exe_path}" >nul',
+        f'start "" "{target_exe_path}"',
+        'del /f /q "%~f0"',
+    ]
+
+    with open(bat_path, "w", encoding="utf-8") as f:
+        f.write("\r\n".join(bat_lines))
+
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    subprocess.Popen(["cmd.exe", "/c", bat_path], creationflags=creationflags)
+
+
+def apply_pending_update():
+    global _app_update_busy
+    if not getattr(sys, "frozen", False) or not _pending_update:
+        return
+
+    with _writes_lock:
+        rem = _pending_writes
+    if rem > 0:
+        flash(f"Подождите, идёт запись в таблицу (осталось: {rem})…", DODO)
+        return
+
+    with _app_update_lock:
+        if _app_update_busy:
+            return
+        _app_update_busy = True
+
+    remote_ver = _pending_update["version"]
+    exe_url = _pending_update["exe_url"]
+    btn_app_update.configure(state="disabled", text="Скачиваю…")
+    flash(f"Скачиваю обновление ({remote_ver})…", BLUE)
+
+    def worker():
+        global _app_update_busy
+        tmp_exe = os.path.join(BASE_DIR, "DodoLunch_new.exe")
+        try:
+            if exe_url.lower().startswith("file://"):
+                src_path = exe_url[7:].lstrip("/")
+                with open(src_path, "rb") as src_f, open(tmp_exe, "wb") as dst_f:
+                    dst_f.write(src_f.read())
+            elif os.path.exists(exe_url):
+                with open(exe_url, "rb") as src_f, open(tmp_exe, "wb") as dst_f:
+                    dst_f.write(src_f.read())
+            else:
+                with requests.get(exe_url, stream=True, timeout=30) as r:
+                    r.raise_for_status()
+                    with open(tmp_exe, "wb") as dst_f:
+                        for chunk in r.iter_content(chunk_size=65536):
+                            if chunk:
+                                dst_f.write(chunk)
+
+            if not os.path.exists(tmp_exe) or os.path.getsize(tmp_exe) < 100_000:
+                raise RuntimeError("Скачанный файл повреждён или пуст")
+
+            def restart_ui():
+                flash("Обновление скачано, перезапускаю…", SUCCESS)
+                _launch_exe_replacement(tmp_exe, sys.executable)
+                app.after(200, app.destroy)
+
+            app.after(0, restart_ui)
+
+        except Exception as e:
+            try:
+                if os.path.exists(tmp_exe):
+                    os.remove(tmp_exe)
+            except Exception:
+                pass
+
+            def err_ui():
+                show_update_button(remote_ver)
+                flash(f"Ошибка обновления: {e}", DANGER_TEXT)
+
+            app.after(0, err_ui)
+        finally:
+            with _app_update_lock:
+                _app_update_busy = False
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def _set_close_enabled(enabled):
+    try:
+        btn_close.configure(state="normal" if enabled else "disabled")
+    except tk.TclError:
+        pass
+
+
+def enqueue_write(task_fn):
+    global _pending_writes
+    with _writes_lock:
+        _pending_writes += 1
+    app.after(0, lambda: _set_close_enabled(False))
+    write_queue.put(task_fn)
+
+
+def write_worker():
+    global _pending_writes
+    while True:
+        task_fn = write_queue.get()
+        try:
+            task_fn()
+        except Exception as e:
+            app.after(0, lambda err=e: flash(
+                f"Ошибка записи: {err}. Нажмите «Обновить данные»", DANGER_TEXT))
+        finally:
+            with _writes_lock:
+                _pending_writes = max(0, _pending_writes - 1)
+                rem = _pending_writes
+            if rem == 0:
+                app.after(0, lambda: _set_close_enabled(True))
+            write_queue.task_done()
+
+
+def request_close():
+    with _writes_lock:
+        rem = _pending_writes
+    if rem > 0:
+        flash(f"Подождите, идёт запись в таблицу (осталось: {rem})…", DODO)
+        return
+    app.destroy()
+
+
+def _load_cached_token():
+    if not os.path.exists(TOKEN_CACHE_FILE):
+        return None, 0.0
+    try:
+        with open(TOKEN_CACHE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        token = data.get("token")
+        exp_ts = float(data.get("exp_ts", 0))
+        if token and time.time() < exp_ts - 60:
+            return token, exp_ts
+    except Exception:
+        pass
+    return None, 0.0
+
+
+def _save_cached_token(creds):
+    try:
+        if not creds.token:
+            return 0.0
+        exp_ts = time.time() + 3300
+        if creds.expiry:
+            exp = creds.expiry
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=timezone.utc)
+            exp_ts = exp.timestamp()
+        with open(TOKEN_CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump({"token": creds.token, "exp_ts": exp_ts}, f)
+        return exp_ts
+    except Exception:
+        return time.time() + 3300
+
+
+def _attach_session_timeout(session):
+    orig_request = session.request
+
+    def request_with_timeout(*args, **kwargs):
+        kwargs.setdefault("timeout", HTTP_TIMEOUT_SEC)
+        return orig_request(*args, **kwargs)
+
+    session.request = request_with_timeout
+
+
+def _init_session(force_fresh=False):
+    global api_session, _token_exp_ts
+    with _session_lock:
+        if api_session is None:
+            api_session = AuthorizedSession(None)
+            _attach_session_timeout(api_session)
+
+        if not force_fresh:
+            cached_token, exp_ts = _load_cached_token()
+            if cached_token:
+                creds = Credentials(token=cached_token, scopes=SCOPES)
+                api_session.credentials = creds
+                _token_exp_ts = exp_ts
+                return
+
+        try:
+            if os.path.exists(TOKEN_CACHE_FILE):
+                os.remove(TOKEN_CACHE_FILE)
+        except Exception:
+            pass
+
+        creds = service_account.Credentials.from_service_account_file(
+            KEY_FILE, scopes=SCOPES
+        )
+        creds.refresh(Request())
+        _token_exp_ts = _save_cached_token(creds)
+        api_session.credentials = creds
+
+
+def _api_request(method, url, retries=2, **kwargs):
+    if time.time() >= _token_exp_ts - 60:
+        _init_session(force_fresh=True)
+
+    last_err = None
+    for attempt in range(retries + 1):
+        try:
+            resp = api_session.request(method, url, **kwargs)
+            if resp.status_code == 401:
+                _init_session(force_fresh=True)
+                resp = api_session.request(method, url, **kwargs)
+            resp.raise_for_status()
+            return resp.json()
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+            last_err = e
+            if attempt < retries:
+                continue
+            raise last_err
+
+
+def _api_batch_get(ranges):
+    return _api_request(
+        "GET",
+        f"{SHEETS_API}/values:batchGet",
+        params={"ranges": ranges},
+    )
+
+
+def _api_batch_update(data_items):
+    return _api_request(
+        "POST",
+        f"{SHEETS_API}/values:batchUpdate",
+        json={
+            "valueInputOption": "RAW",
+            "data": data_items,
+        },
+    )
+
+
+def _api_append_row(range_name, row_values):
+    return _api_request(
+        "POST",
+        f"{SHEETS_API}/values/{range_name}:append",
+        params={"valueInputOption": "RAW", "insertDataOption": "INSERT_ROWS"},
+        json={"values": [row_values]},
+    )
+
+
+def _ensure_sh():
+    global sh
+    with _sh_lock:
+        if sh is None:
+            if time.time() >= _token_exp_ts - 60:
+                _init_session(force_fresh=True)
+            gc = gspread.Client(auth=api_session.credentials, session=api_session)
+            sh = gc.open_by_key(SHEET_KEY)
+        return sh
+
+
+def get_ws(name):
+    ws = ws_cache.get(name)
+    if ws is None:
+        ws = _ensure_sh().worksheet(name)
+        ws_cache[name] = ws
+    return ws
+
+
+def init_backend():
+    global _init_busy
+    with _init_lock:
+        if _init_busy:
+            return
+        _init_busy = True
+
+    try:
+        if not os.path.exists(KEY_FILE):
+            app.after(0, lambda: flash(
+                f"Не найден ключ {os.path.basename(KEY_FILE)} рядом с программой", DANGER_TEXT))
+            return
+
+        _init_session(force_fresh=False)
+
+        try:
+            load_all(cleanup=True)
+        except Exception as e:
+            resp = getattr(e, "response", None)
+            if resp is not None and resp.status_code == 400:
+                _ensure_sh()
+                ensure_tabs()
+                load_all(cleanup=True)
+            else:
+                raise
+
+        _ready.set()
+
+        def done():
+            refresh_date()
+            refresh_names()
+            update_counters()
+            flash("Готово к работе", SUCCESS)
+
+        app.after(0, done)
+
+        # Тихо прогреваем метаданные таблицы, «Журнал» и проверяем обновления в фоне
+        try:
+            get_ws("Журнал")
+        except Exception:
+            pass
+        check_for_updates_background()
+
+    except Exception as e:
+        app.after(0, lambda err=e: flash(f"Нет связи с таблицей: {err}", DANGER_TEXT))
+    finally:
+        with _init_lock:
+            _init_busy = False
+
+
+def ensure_tabs():
+    book = _ensure_sh()
+    headers = {
+        "Сотрудники": ["Фамилия", "Имя"],
+        "Курьеры": ["Фамилия", "Имя"],
+        "Коды": ["Промокод", "Статус", "Кому", "Дата и время"],
+        "Журнал": JOURNAL_HEADER,
+    }
+    for name, head in headers.items():
+        try:
+            ws = book.worksheet(name)
+        except gspread.WorksheetNotFound:
+            ws = book.add_worksheet(title=name, rows=200, cols=10)
+        ws_cache[name] = ws
+        vals = ws.get_all_values()
+        if not vals:
+            ws.append_row(head)
+        elif [str(c).strip() for c in vals[0][:len(head)]] != head:
+            try:
+                ws.insert_rows(values=[head], row=1)
+            except (TypeError, gspread.exceptions.APIError):
+                pass
+
+    try:
+        info = book.worksheet("info")
+        if not info.get_all_values():
+            info.update(values=[[line] for line in INFO_MEMO.splitlines()],
+                        range_name="A1")
+    except gspread.WorksheetNotFound:
+        info = book.add_worksheet(title="info", rows=200, cols=10)
+        info.update(values=[[line] for line in INFO_MEMO.splitlines()],
+                    range_name="A1")
+
+
+def parse_staff(rows):
+    out = []
+    for i, r in enumerate(rows):
+        if i == 0 and [str(c).strip() for c in r[:2]] == ["Фамилия", "Имя"]:
+            continue
+        if r and str(r[0]).strip():
+            out.append({"row": i + 1,
+                        "fam": str(r[0]).strip(),
+                        "name": str(r[1]).strip() if len(r) > 1 else ""})
+    return out
+
+
+def parse_codes(rows):
+    out = []
+    for i, r in enumerate(rows):
+        if i == 0 and [str(c).strip() for c in r[:1]] == ["Промокод"]:
+            continue
+        if r and str(r[0]).strip():
+            out.append({"row": i + 1,
+                        "code": str(r[0]).strip(),
+                        "status": str(r[1]).strip() if len(r) > 1 else "",
+                        "who": str(r[2]).strip() if len(r) > 2 else "",
+                        "when": str(r[3]).strip() if len(r) > 3 else ""})
+    return out
+
+
+def parse_journal(rows):
+    out = []
+    if not rows:
+        return out
+    start = 1 if [str(c).strip() for c in rows[0][:6]] == JOURNAL_HEADER else 0
+    for i in range(start, len(rows)):
+        r = rows[i]
+        if any(str(c).strip() for c in r):
+            out.append({"row": i + 1, "vals": (list(r) + [""] * 6)[:6]})
+    return out
+
+
+def _schedule_anomaly_cleanup(raw_code_rows, parsed_codes, parsed_journal):
+    """Находит несостыковки в B:D на листе 'Коды' и чистит их в фоновой очереди."""
+    journal_codes = {
+        str(e["vals"][3]).strip()
+        for e in parsed_journal
+        if len(e["vals"]) > 3 and str(e["vals"][3]).strip()
+    }
+    clean_updates = []
+
+    for idx, r in enumerate(raw_code_rows):
+        if idx == 0 and [str(c).strip() for c in r[:1]] == ["Промокод"]:
+            continue
+        padded = (list(r) + ["", "", "", ""])[:4]
+        code_val = str(padded[0]).strip()
+        tail = [str(x).strip() for x in padded[1:4]]
+        if not code_val and any(tail):
+            clean_updates.append({"range": f"Коды!B{idx + 1}:D{idx + 1}",
+                                  "values": [["", "", ""]]})
+
+    for c in parsed_codes:
+        st = str(c["status"]).strip()
+        who = str(c["who"]).strip()
+        when = str(c["when"]).strip()
+        code_str = str(c["code"]).strip()
+
+        has_any = any((st, who, when))
+        is_marked_used = st.lower() == "выдан"
+
+        if has_any and (not is_marked_used or not who or not when or code_str not in journal_codes):
+            c.update(status="", who="", when="")
+            clean_updates.append({"range": f"Коды!B{c['row']}:D{c['row']}",
+                                  "values": [["", "", ""]]})
+
+    if clean_updates and api_session is not None:
+        def cleanup_task():
+            _api_batch_update(clean_updates)
+
+        enqueue_write(cleanup_task)
+
+
+def load_all(cleanup=False, only_dynamic=False):
+    if only_dynamic:
+        ranges = ["Коды!A:D", "Журнал!A:F"]
+        parsers = (
+            ("Коды", parse_codes),
+            ("Журнал", parse_journal),
+        )
+    else:
+        ranges = [
+            "Сотрудники!A:B",
+            "Курьеры!A:B",
+            "Коды!A:D",
+            "Журнал!A:F",
+        ]
+        parsers = (
+            ("Сотрудники", parse_staff),
+            ("Курьеры", parse_staff),
+            ("Коды", parse_codes),
+            ("Журнал", parse_journal),
+        )
+
+    resp = _api_batch_get(ranges)
+    value_ranges = resp.get("valueRanges", [])
+
+    raw_map = {}
+    for (name, parser), vr in zip(parsers, value_ranges):
+        vals = vr.get("values", [])
+        raw_map[name] = vals
+        state[name] = parser(vals)
+
+    if cleanup:
+        _schedule_anomaly_cleanup(raw_map.get("Коды", []), state["Коды"], state["Журнал"])
+
+
+def reload_async(after_ok=None):
+    if not _ready.is_set():
+        flash("Переподключаюсь к таблице…", BLUE)
+        threading.Thread(target=init_backend, daemon=True).start()
+        return
+
+    with _writes_lock:
+        rem = _pending_writes
+    if rem > 0:
+        flash(f"Подождите, сохраняю в таблицу (осталось: {rem})…", DODO)
+        return
+
+    flash("Обновляю данные…", BLUE)
+
+    def job():
+        try:
+            load_all(cleanup=True, only_dynamic=False)
+
+            def done():
+                refresh_date()
+                refresh_names()
+                update_counters()
+                if history_alive():
+                    rebuild_history_list()
+                flash("Данные обновлены", SUCCESS)
+                if after_ok:
+                    after_ok()
+
+            app.after(0, done)
+        except Exception as e:
+            app.after(0, lambda err=e: flash(f"Ошибка обновления: {e}", DANGER_TEXT))
+
+    threading.Thread(target=job, daemon=True).start()
+
+
+def work_day(now):
+    d = now if now.hour >= CUTOFF_HOUR else now - timedelta(days=1)
+    return d.date().isoformat()
+
+
+def norm_wd(v):
+    if isinstance(v, datetime):
+        return v.date().isoformat()
+    if hasattr(v, "isoformat") and not isinstance(v, str):
+        return v.isoformat()
+    s = str(v).strip()
+    m = re.match(r"^(\d{1,2})[./](\d{1,2})[./](\d{4})", s)
+    if m:
+        d, mo, y = m.groups()
+        return f"{y}-{int(mo):02d}-{int(d):02d}"
+    return s[:10]
+
+
+def is_free(st):
+    return str(st).strip().lower() in ("свободен", "")
+
+
+def update_counters():
+    try:
+        free_cnt = sum(1 for c in state["Коды"] if is_free(c["status"]))
+        wd = work_day(datetime.now())
+        day_cnt = sum(1 for e in state["Журнал"] if norm_wd(e["vals"][5]) == wd)
+        color = DANGER_TEXT if free_cnt == 0 else (DODO if free_cnt <= 5 else MUTED)
+        counter_label.configure(
+            text=f"Свободно кодов: {free_cnt}  •  Выдано за смену: {day_cnt}",
+            text_color=color,
+        )
+    except tk.TclError:
+        pass
+
+
+def refresh_date():
+    try:
+        date_label.configure(text=today_str())
+    except tk.TclError:
+        pass
+
+
+def _tick_date():
+    refresh_date()
+    app.after(60_000, _tick_date)
+
+
+# ---------- СТАТУСНАЯ СТРОКА С ТАЙМЕРОМ ----------
+_flash_job = [None]
+
+
+def flash(text, color=TEXT, reset_result=False):
+    if _flash_job[0] is not None:
+        try:
+            app.after_cancel(_flash_job[0])
+        except Exception:
+            pass
+        _flash_job[0] = None
+    status_label.configure(text=text, text_color=color)
+    if text:
+        def clear():
+            status_label.configure(text="")
+            if reset_result and result_label.cget("text") == "Промокод отменён":
+                result_label.configure(text="—", font=F_CODE, text_color=MUTED)
+            _flash_job[0] = None
+
+        _flash_job[0] = app.after(STATUS_TTL_MS, clear)
+
+
+# ---------- ВЫПАДАЮЩИЙ СПИСОК С СЕРЫМИ НЕАКТИВНЫМИ ПУНКТАМИ ----------
+DISABLED_TAG = "  (уже выдан сегодня)"
+_disabled_people = set()
+_set_guard_job = [None]
+
+
+def clean_person_name(val):
+    s = str(val or "").strip()
+    if s.endswith(DISABLED_TAG):
+        s = s[:-len(DISABLED_TAG)].strip()
+    return s
+
+
+def _force_combo_value(target_text):
+    try:
+        combo.set(target_text)
+        entry = getattr(combo, "_entry", None)
+        if entry is not None and entry.winfo_exists():
+            was_readonly = str(entry.cget("state")) == "readonly"
+            if was_readonly:
+                entry.configure(state="normal")
+            entry.delete(0, "end")
+            entry.insert(0, target_text)
+            if was_readonly:
+                entry.configure(state="readonly")
+    except tk.TclError:
+        pass
+
+
+def _get_used_today_set(role):
+    wd = work_day(datetime.now())
+    counts = {}
+    for e in state["Журнал"]:
+        if e["vals"][0].strip() == role and norm_wd(e["vals"][5]) == wd:
+            person = f"{e['vals'][1]} {e['vals'][2]}".strip()
+            counts[person] = counts.get(person, 0) + 1
+    return {p for p, cnt in counts.items() if cnt >= MAX_CODES_PER_DAY}
+
+
+def _patch_combo_dropdown_menu(display_items):
+    """Помечает уже получивших сегодня серым цветом и отключает выбор в меню."""
+    def patch():
+        try:
+            menu = combo._dropdown_menu
+        except AttributeError:
+            return
+        if menu is None or not menu.winfo_exists():
+            return
+
+        end_idx = menu.index("end")
+        if end_idx is None:
+            return
+
+        for idx in range(end_idx + 1):
+            try:
+                label = menu.entrycget(idx, "label")
+                raw_name = clean_person_name(label)
+                if raw_name in _disabled_people:
+                    menu.entryconfigure(
+                        idx,
+                        label=f"{raw_name}{DISABLED_TAG}",
+                        state="disabled",
+                        foreground=MUTED,
+                    )
+                else:
+                    menu.entryconfigure(
+                        idx,
+                        label=raw_name,
+                        state="normal",
+                        foreground=TEXT,
+                    )
+            except tk.TclError:
+                pass
+
+    app.after(15, patch)
+
+
+def refresh_names(preferred_person=None, keep_used=False):
+    global _disabled_people, _last_issued_person
+    role = cat_var.get()
+    person_label.configure(
+        text="Выбери сотрудника" if role == "Сотрудник" else "Выбери курьера"
+    )
+
+    prev = clean_person_name(preferred_person if preferred_person is not None else combo.get())
+    if not prev and keep_used and _last_issued_person:
+        prev = _last_issued_person
+
+    _disabled_people = _get_used_today_set(role)
+
+    raw_names = [f"{r['fam']} {r['name']}".strip()
+                 for r in state[CAT_SHEET[role]]]
+
+    # Сначала свободные, внизу — уже получившие сегодня
+    free_names = [n for n in raw_names if n not in _disabled_people]
+    used_names = [f"{n}{DISABLED_TAG}" for n in raw_names if n in _disabled_people]
+    display_values = free_names + used_names
+
+    combo.configure(values=display_values)
+
+    chosen = ""
+    if prev in free_names:
+        chosen = prev
+    elif keep_used and prev in raw_names:
+        chosen = f"{prev}{DISABLED_TAG}"
+    elif free_names:
+        chosen = free_names[0]
+    elif display_values:
+        chosen = display_values[0]
+
+    _force_combo_value(chosen)
+
+    if keep_used and chosen:
+        if _set_guard_job[0] is not None:
+            try:
+                app.after_cancel(_set_guard_job[0])
+            except Exception:
+                pass
+        _set_guard_job[0] = app.after(25, lambda txt=chosen: _force_combo_value(txt))
+
+    _patch_combo_dropdown_menu(display_values)
+
+
+def clear_result(keep_issued_person=False):
+    global pending_issue, _last_issued_person
+    pending_issue = None
+    if not keep_issued_person:
+        _last_issued_person = None
+    hide_quick_undo()
+    result_label.configure(text="—", font=F_CODE, text_color=MUTED)
+    if _flash_job[0] is not None:
+        try:
+            app.after_cancel(_flash_job[0])
+        except Exception:
+            pass
+        _flash_job[0] = None
+    status_label.configure(text="", text_color=TEXT)
+
+
+def on_category_switch(_=None):
+    global _last_issued_person
+    _last_issued_person = None
+    refresh_names()
+    clear_result()
+
+
+def next_journal_row():
+    if state["Журнал"]:
+        return state["Журнал"][-1]["row"] + 1
+    return 2
+
+
+def history_alive():
+    try:
+        return (history_win is not None and history_win.winfo_exists()
+                and history_box is not None and history_box.winfo_exists())
+    except tk.TclError:
+        return False
+
+
+# ---------- ВЫДАЧА И БЫСТРАЯ ОТМЕНА ----------
+pending_issue = None
+
+
+def show_quick_undo():
+    quick_undo_btn.pack(fill="x", padx=16, pady=(0, 14))
+
+
+def hide_quick_undo():
+    quick_undo_btn.pack_forget()
+
+
+def quick_undo():
+    global pending_issue
+    if pending_issue is None:
+        return
+    jrow, code = pending_issue["jrow"], pending_issue["code"]
+    pending_issue = None
+    hide_quick_undo()
+    result_label.configure(text="Промокод отменён",
+                           font=(FONT_FAMILY, 16, "bold"),
+                           text_color=DANGER_TEXT)
+    return_code(jrow, code)
+
+
+def on_person_changed(choice=None):
+    global _last_issued_person
+    raw_choice = choice if choice is not None else combo.get()
+    cleaned = clean_person_name(raw_choice)
+    if cleaned in _disabled_people:
+        if cleaned == _last_issued_person:
+            _force_combo_value(f"{cleaned}{DISABLED_TAG}")
+            return
+        _last_issued_person = None
+        refresh_names(preferred_person="")
+        flash(f"{cleaned}: промокод сегодня уже выдан", DODO)
+        return
+    _last_issued_person = None
+    if choice is not None and str(choice).endswith(DISABLED_TAG):
+        _force_combo_value(cleaned)
+    clear_result()
+
+
+def _unlock_issue_btn():
+    global _issue_busy
+    _issue_busy = False
+    try:
+        btn_issue.configure(state="normal", text="Выдать промокод")
+    except tk.TclError:
+        pass
+
+
+def issue_code():
+    global pending_issue, _issue_busy, _last_issued_person
+    if _issue_busy:
+        return
+    if not _ready.is_set() or api_session is None:
+        flash("Подключаюсь к таблице, секунду…", BLUE)
+        return
+
+    kind = cat_var.get()
+    person = clean_person_name(combo.get())
+    if not person:
+        flash("Выберите человека из списка", DANGER_TEXT)
+        return
+
+    if person in _disabled_people:
+        flash(f"{person}: промокод сегодня уже выдан", DODO)
+        return
+
+    _issue_busy = True
+    pending_issue = None
+    hide_quick_undo()
+    btn_issue.configure(state="disabled", text="Проверяю…")
+    flash("Сверяюсь с таблицей…", BLUE)
+
+    def check_and_prepare():
+        try:
+            load_all(cleanup=True, only_dynamic=True)
+        except Exception as e:
+            def err_ui():
+                _unlock_issue_btn()
+                flash(f"Не удалось проверить таблицу: {e}", DANGER_TEXT)
+            app.after(0, err_ui)
+            return
+
+        def proceed():
+            global pending_issue, _last_issued_person
+            refresh_names(preferred_person=person)
+            update_counters()
+            if history_alive():
+                rebuild_history_list()
+
+            wd = work_day(datetime.now())
+            today = [e for e in state["Журнал"]
+                     if e["vals"][0].strip() == kind
+                     and f"{e['vals'][1]} {e['vals'][2]}".strip() == person
+                     and norm_wd(e["vals"][5]) == wd]
+            if len(today) >= MAX_CODES_PER_DAY:
+                _unlock_issue_btn()
+                flash(f"{person}: промокод сегодня уже выдан", DODO)
+                return
+
+            entry = next((c for c in state["Коды"] if is_free(c["status"])), None)
+            if entry is None:
+                _unlock_issue_btn()
+                result_label.configure(text="—", font=F_CODE, text_color=MUTED)
+                flash("Свободные коды закончились", DANGER_TEXT)
+                return
+
+            now = datetime.now()
+            when = now.strftime("%d.%m.%Y %H:%M")
+            code = entry["code"]
+            code_row = entry["row"]
+            parts = person.split()
+            fam = parts[0]
+            name = parts[1] if len(parts) > 1 else ""
+
+            btn_issue.configure(state="disabled", text="Сохраняю…")
+            result_label.configure(text=code, font=F_CODE, text_color=TEXT)
+            flash("Сохраняю в таблицу…", BLUE)
+
+            entry.update(status="выдан", who=person, when=when)
+            jrow = next_journal_row()
+            journal_vals = [kind, fam, name, code, when, wd]
+            pending_issue = {"jrow": jrow, "code": code}
+            _last_issued_person = person
+            state["Журнал"].append({"row": jrow, "vals": journal_vals})
+
+            refresh_names(preferred_person=person, keep_used=True)
+            update_counters()
+            if history_alive():
+                rebuild_history_list()
+
+            def task():
+                try:
+                    try:
+                        # Один сетевой запрос сразу на оба листа
+                        _api_batch_update([
+                            {
+                                "range": f"Коды!B{code_row}:D{code_row}",
+                                "values": [["выдан", person, when]],
+                            },
+                            {
+                                "range": f"Журнал!A{jrow}:F{jrow}",
+                                "values": [journal_vals],
+                            },
+                        ])
+                    except Exception:
+                        # Резервный путь (например, если в Журнале кончились пустые строки сетки)
+                        _api_batch_update([
+                            {
+                                "range": f"Коды!B{code_row}:D{code_row}",
+                                "values": [["выдан", person, when]],
+                            },
+                        ])
+                        _api_append_row("Журнал!A:F", journal_vals)
+
+                    def done():
+                        flash(f"Выдано: {person}", SUCCESS)
+                        show_quick_undo()
+
+                    app.after(0, done)
+                except Exception as e:
+                    app.after(0, lambda err=e: flash(
+                        f"Ошибка записи: {err}. Нажмите «Обновить данные»", DANGER_TEXT))
+                finally:
+                    app.after(0, _unlock_issue_btn)
+
+            enqueue_write(task)
+
+        app.after(0, proceed)
+
+    threading.Thread(target=check_and_prepare, daemon=True).start()
+
+
+def return_code(jrow, code):
+    global pending_issue, _last_issued_person
+    code_str = str(code).strip()
+
+    if result_label.cget("text").strip() == code_str:
+        result_label.configure(text="—", font=F_CODE, text_color=MUTED)
+
+    if pending_issue is not None:
+        if pending_issue["code"].strip() == code_str:
+            pending_issue = None
+            _last_issued_person = None
+            hide_quick_undo()
+        elif pending_issue["jrow"] > jrow:
+            pending_issue["jrow"] -= 1
+
+    state["Журнал"] = [e for e in state["Журнал"] if e["row"] != jrow]
+    for e in state["Журнал"]:
+        if e["row"] > jrow:
+            e["row"] -= 1
+
+    code_row = None
+    for c in state["Коды"]:
+        if c["code"].strip() == code_str:
+            code_row = c["row"]
+            c.update(status="", who="", when="")
+            break
+
+    refresh_names()
+    update_counters()
+    if history_alive():
+        rebuild_history_list()
+    flash(f"Код {code} возвращён, сохраняю…", BLUE)
+
+    def task():
+        try:
+            get_ws("Журнал").delete_rows(jrow)
+            target_row = code_row
+            if target_row is None:
+                resp = _api_batch_get(["Коды!A:A"])
+                col_a = resp.get("valueRanges", [{}])[0].get("values", [])
+                for idx, row_vals in enumerate(col_a):
+                    if row_vals and str(row_vals[0]).strip() == code_str:
+                        target_row = idx + 1
+                        break
+            if target_row is not None:
+                _api_batch_update([{
+                    "range": f"Коды!B{target_row}:D{target_row}",
+                    "values": [["", "", ""]],
+                }])
+            app.after(0, lambda: flash(
+                f"Код {code} возвращён", SUCCESS, reset_result=True))
+        except Exception as e:
+            app.after(0, lambda err=e: flash(
+                f"Ошибка записи: {err}. Нажмите «Обновить данные»", DANGER_TEXT))
+
+    enqueue_write(task)
+
+
+# ---------- ДИАЛОГИ: ИСТОРИЯ И ПАМЯТКА ----------
+def rebuild_history_list():
+    for w in history_box.winfo_children():
+        w.destroy()
+
+    entries = list(reversed(state["Журнал"]))[:HISTORY_LIMIT]
+    if not entries:
+        ctk.CTkLabel(history_box, text="Выдач пока нет",
+                     font=F_SMALL, text_color=MUTED).pack(pady=20)
+    else:
+        for e in entries:
+            vals = e["vals"]
+            kind, fam, name, code, when = vals[0], vals[1], vals[2], vals[3], vals[4]
+            who = f"{fam} {name}".strip()
+            line = ctk.CTkFrame(history_box, fg_color=CARD,
+                                corner_radius=10, border_width=1,
+                                border_color=BORDER)
+            line.pack(fill="x", padx=4, pady=4)
+            ctk.CTkLabel(line, text=f"  {when}  |  {kind}  |  {who}  |  {code}",
+                         font=F_SMALL, anchor="w",
+                         text_color=TEXT).pack(side="left", padx=6, pady=8)
+            ctk.CTkButton(line, text="Вернуть", width=78, height=28,
+                          corner_radius=8, font=(FONT_FAMILY, 12, "bold"),
+                          fg_color=DANGER_BG, hover_color=DANGER_HV,
+                          border_width=1, border_color=DANGER_TEXT,
+                          text_color=DANGER_TEXT,
+                          command=lambda sr=e["row"], c=code:
+                          return_code(sr, c)).pack(side="right", padx=8)
+
+
+def close_history():
+    global history_win, history_box
+    history_win = None
+    history_box = None
+
+
+def raise_dialog(win, w, h):
+    try:
+        x = app.winfo_x() + (app.winfo_width() - w) // 2
+        y = app.winfo_y() + 40
+        win.geometry(f"{w}x{h}+{x}+{y}")
+    except tk.TclError:
+        pass
+    win.transient(app)
+    win.lift()
+    win.attributes("-topmost", True)
+    win.after(10, lambda: win.attributes("-topmost", False))
+    win.after(250, lambda: apply_icon(win))
+    try:
+        win.grab_set()
+    except tk.TclError:
+        pass
+    win.focus_force()
+
+
+def show_history():
+    global history_win, history_box
+
+    if history_alive():
+        rebuild_history_list()
+        raise_dialog(history_win, 580, 520)
+        return
+
+    history_win = ctk.CTkToplevel(app)
+    history_win.title("История выдач")
+    history_win.configure(fg_color=BG)
+    history_win.protocol("WM_DELETE_WINDOW", history_win.destroy)
+    history_win.bind("<Destroy>", lambda e: close_history()
+                     if e.widget is history_win else None)
+
+    ctk.CTkLabel(history_win, text="Последние выдачи",
+                 font=(FONT_FAMILY, 18, "bold"), text_color=TEXT).pack(pady=(14, 2))
+    ctk.CTkLabel(history_win, text="«Вернуть» — код снова свободен, запись из журнала удалена",
+                 font=F_SMALL, text_color=MUTED).pack(pady=(0, 8))
+
+    ctk.CTkButton(history_win, text="Закрыть", width=150, height=38,
+                  corner_radius=10, font=F_BUTTON,
+                  fg_color=CARD, hover_color=INPUT_HV,
+                  border_width=1, border_color=BORDER,
+                  text_color=TEXT,
+                  command=history_win.destroy).pack(side="bottom", pady=14)
+
+    history_box = ctk.CTkScrollableFrame(history_win, width=540, height=380,
+                                         fg_color=BG)
+    history_box.pack(padx=14, pady=4, fill="both", expand=True)
+    rebuild_history_list()
+
+    raise_dialog(history_win, 580, 520)
+
+
+def show_memo():
+    win = ctk.CTkToplevel(app)
+    win.title("Памятка менеджеру")
+    win.configure(fg_color=BG)
+    win.protocol("WM_DELETE_WINDOW", win.destroy)
+
+    ctk.CTkLabel(win, text="Памятка менеджеру",
+                 font=(FONT_FAMILY, 18, "bold"), text_color=TEXT).pack(pady=(14, 6))
+
+    box = ctk.CTkTextbox(win, width=480, height=420,
+                         font=F_SMALL, wrap="word",
+                         fg_color=CARD, border_width=1,
+                         border_color=BORDER, corner_radius=12,
+                         text_color=TEXT)
+    box.pack(padx=16, pady=6, fill="both", expand=True)
+    box.insert("1.0", MEMO_TEXT)
+    box.configure(state="disabled")
+
+    ctk.CTkButton(win, text="Понятно", width=140, height=38,
+                  corner_radius=19, font=F_BUTTON,
+                  fg_color=BLUE, hover_color=BLUE_HV,
+                  text_color="#FFFFFF",
+                  command=win.destroy).pack(pady=12)
+
+    raise_dialog(win, 520, 560)
+
+
+# ---------- ГЛАВНОЕ ОКНО ----------
+ctk.set_appearance_mode("light")
+app = ctk.CTk()
+app.title("DODO IS • Обеды")
+apply_icon(app)
+app.overrideredirect(True)
+app.geometry("430x695")
+app.configure(fg_color=BG)
+app.protocol("WM_DELETE_WINDOW", request_close)
+
+history_win = None
+history_box = None
+
+user32 = ctypes.windll.user32 if sys.platform == "win32" else None
+HWND = [None]
+SW_MINIMIZE = 6
+SW_RESTORE = 9
+
+_fade_job = [None]
+
+
+def fade_in(step=0):
+    if _fade_job[0] is not None:
+        try:
+            app.after_cancel(_fade_job[0])
+        except Exception:
+            pass
+        _fade_job[0] = None
+
+    alpha = min(1.0, (step + 1) * 0.2)
+    try:
+        app.attributes("-alpha", alpha)
+    except tk.TclError:
+        return
+
+    if alpha < 1.0:
+        _fade_job[0] = app.after(15, lambda: fade_in(step + 1))
+
+
+def on_unmap(e):
+    if e.widget is app:
+        try:
+            app.attributes("-alpha", 0.0)
+        except tk.TclError:
+            pass
+
+
+def on_map(e):
+    if e.widget is app:
+        app.update_idletasks()
+        fade_in(0)
+
+
+def hide_window():
+    try:
+        app.attributes("-alpha", 0.0)
+    except tk.TclError:
+        pass
+    if user32 and HWND[0]:
+        user32.ShowWindowAsync(HWND[0], SW_MINIMIZE)
+    else:
+        app.withdraw()
+
+
+def restore_window():
+    try:
+        app.attributes("-alpha", 0.0)
+    except tk.TclError:
+        pass
+    if user32 and HWND[0]:
+        user32.ShowWindowAsync(HWND[0], SW_RESTORE)
+    app.lift()
+    try:
+        app.focus_force()
+    except tk.TclError:
+        pass
+    app.update_idletasks()
+    fade_in(0)
+
+
+def enable_taskbar():
+    if not user32:
+        return
+
+    def apply():
+        try:
+            hwnd = user32.GetParent(app.winfo_id())
+            if not hwnd:
+                hwnd = app.winfo_id()
+            HWND[0] = hwnd
+
+            # Разрешаем иконку на панели задач
+            GWL_EXSTYLE = -20
+            WS_EX_APPWINDOW = 0x40000
+            WS_EX_TOOLWINDOW = 0x80
+            ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            user32.SetWindowLongW(
+                hwnd, GWL_EXSTYLE,
+                (ex_style | WS_EX_APPWINDOW) & ~WS_EX_TOOLWINDOW)
+
+            # Добавляем стиль сворачивания, чтобы клик по панели задач работал корректно
+            GWL_STYLE = -16
+            WS_MINIMIZEBOX = 0x00020000
+            style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+            user32.SetWindowLongW(hwnd, GWL_STYLE, style | WS_MINIMIZEBOX)
+
+            # Перерегистрируем окно в панели задач Windows
+            app.withdraw()
+            app.after(10, app.deiconify)
+        except Exception:
+            pass
+
+    app.after(100, apply)
+
+
+hotkey_busy = [False]
+
+
+def hotkey_watcher():
+    if not user32:
+        return
+    VK_CTRL, VK_ALT, VK_L = 0x11, 0x12, 0x4C
+    while True:
+        time.sleep(0.15)
+        try:
+            pressed = (user32.GetAsyncKeyState(VK_CTRL) & 0x8000
+                       and user32.GetAsyncKeyState(VK_ALT) & 0x8000
+                       and user32.GetAsyncKeyState(VK_L) & 0x8000)
+        except Exception:
+            return
+        if pressed and not hotkey_busy[0]:
+            hotkey_busy[0] = True
+            app.after(0, toggle_window)
+        elif not pressed:
+            hotkey_busy[0] = False
+
+
+def toggle_window():
+    if user32 and HWND[0]:
+        if user32.IsIconic(HWND[0]):
+            restore_window()
+        else:
+            hide_window()
+    else:
+        if app.state() == "withdrawn":
+            app.deiconify()
+        else:
+            app.withdraw()
+
+
+NON_DRAG = (ctk.CTkButton, ctk.CTkComboBox, ctk.CTkSegmentedButton,
+            ctk.CTkScrollableFrame)
+
+
+def drag_ok(w):
+    while w is not None:
+        if isinstance(w, NON_DRAG):
+            return False
+        w = getattr(w, "master", None)
+    return True
+
+
+def start_move(e):
+    if not drag_ok(e.widget):
+        return
+    app.dx = e.x_root - app.winfo_x()
+    app.dy = e.y_root - app.winfo_y()
+
+
+def do_move(e):
+    if not drag_ok(e.widget) or not hasattr(app, "dx"):
+        return
+    app.geometry(f"+{e.x_root - app.dx}+{e.y_root - app.dy}")
+
+
+# ---------- ВЁРСТКА ИНТЕРФЕЙСА (DODO IS LIGHT) ----------
+main_frame = ctk.CTkFrame(app, fg_color=BG, border_width=1,
+                          border_color=BORDER, corner_radius=16)
+main_frame.pack(fill="both", expand=True)
+
+# 1. Верхняя панель: логотип DODO IS + кнопки управления окном
+topbar = ctk.CTkFrame(main_frame, fg_color="transparent")
+topbar.pack(fill="x", padx=18, pady=(14, 2))
+
+logo_box = ctk.CTkFrame(topbar, fg_color="transparent")
+logo_box.pack(side="left")
+ctk.CTkLabel(logo_box, text="●", font=(FONT_FAMILY, 14),
+             text_color=DODO).pack(side="left", padx=(0, 6))
+ctk.CTkLabel(logo_box, text="DODO IS  •  Обеды",
+             font=F_LOGO, text_color=TEXT).pack(side="left")
+
+controls = ctk.CTkFrame(topbar, fg_color="transparent")
+controls.pack(side="right")
+
+
+def glyph_btn(parent, text, cmd=None, hover=None):
+    b = ctk.CTkButton(parent, text=text, width=28, height=28,
+                      corner_radius=8, font=(FONT_FAMILY, 13, "bold"),
+                      fg_color="transparent", hover_color=hover or INPUT_HV,
+                      text_color=MUTED, border_width=0, command=cmd)
+    b.pack(side="left", padx=2)
+    return b
+
+
+btn_help  = glyph_btn(controls, "?")
+btn_min   = glyph_btn(controls, "—", cmd=hide_window)
+btn_close = glyph_btn(controls, "✕", cmd=request_close, hover=DANGER_HV)
+
+# 2. Заголовок в стиле DODO IS («Сегодня чт, 3 декабря») + счётчик
+date_bar = ctk.CTkFrame(main_frame, fg_color="transparent")
+date_bar.pack(fill="x", padx=20, pady=(2, 2))
+
+ctk.CTkLabel(date_bar, text="Сегодня", font=F_TITLE,
+             text_color=TEXT).pack(side="left", padx=(0, 8))
+date_label = ctk.CTkLabel(date_bar, text=today_str(), font=F_DATE,
+                          text_color=MUTED)
+date_label.pack(side="left")
+
+counter_label = ctk.CTkLabel(
+    main_frame,
+    text="Свободно кодов: —  •  Выдано за смену: —",
+    font=F_HINT,
+    text_color=MUTED,
+)
+counter_label.pack(anchor="w", padx=20, pady=(0, 10))
+
+# 3. Главная белая карточка (выбор роли + человек + кнопка выдачи)
+work_card = ctk.CTkFrame(main_frame, fg_color=CARD, corner_radius=16,
+                         border_width=1, border_color=BORDER)
+work_card.pack(fill="x", padx=18, pady=(0, 12))
+
+cat_var = ctk.StringVar(value="Сотрудник")
+seg = ctk.CTkSegmentedButton(
+    work_card,
+    values=["Сотрудник", "Курьер"],
+    variable=cat_var,
+    height=38,
+    corner_radius=10,
+    font=F_BUTTON,
+    fg_color=BG,
+    selected_color=CARD,
+    selected_hover_color=CARD,
+    unselected_color=BG,
+    unselected_hover_color=INPUT_HV,
+    text_color=TEXT,
+    command=on_category_switch,
+)
+seg.pack(fill="x", padx=16, pady=(16, 12))
+
+person_label = ctk.CTkLabel(work_card, text="Выбери сотрудника", font=F_LABEL,
+                            text_color=MUTED)
+person_label.pack(anchor="w", padx=18, pady=(0, 4))
+
+combo = ctk.CTkComboBox(
+    work_card,
+    values=[],
+    height=40,
+    corner_radius=10,
+    state="readonly",
+    command=on_person_changed,
+    font=(FONT_FAMILY, 14),
+    dropdown_font=F_ROW,
+    fg_color=INPUT,
+    border_color=BORDER,
+    button_color=INPUT_HV,
+    button_hover_color="#D1D5DB",
+    dropdown_fg_color=CARD,
+    dropdown_hover_color=BG,
+    text_color=TEXT,
+    dropdown_text_color=TEXT,
+)
+combo.pack(fill="x", padx=16, pady=(0, 16))
+
+# Синяя pill-кнопка, как «Открыть смену» в DODO IS
+btn_issue = ctk.CTkButton(
+    work_card,
+    text="Выдать промокод",
+    command=issue_code,
+    height=44,
+    corner_radius=22,
+    fg_color=BLUE,
+    hover_color=BLUE_HV,
+    text_color="#FFFFFF",
+    font=(FONT_FAMILY, 14, "bold"),
+)
+btn_issue.pack(fill="x", padx=32, pady=(0, 18))
+
+# 4. Белая карточка результата
+promo_card = ctk.CTkFrame(main_frame, fg_color=CARD, corner_radius=16,
+                          border_width=1, border_color=BORDER)
+promo_card.pack(fill="x", padx=18, pady=(0, 12))
+
+ctk.CTkLabel(promo_card, text="Выданный промокод",
+             font=F_LABEL, text_color=MUTED).pack(pady=(12, 2))
+
+result_label = ctk.CTkLabel(promo_card, text="—", font=F_CODE, text_color=MUTED)
+result_label.pack(pady=(2, 4))
+
+status_label = ctk.CTkLabel(promo_card, text="Подключаюсь к таблице…",
+                            font=F_SMALL, text_color=MUTED)
+status_label.pack(pady=(0, 12))
+
+quick_undo_btn = ctk.CTkButton(
+    promo_card,
+    text="Отменить выдачу (не тот человек?)",
+    command=quick_undo,
+    height=34,
+    corner_radius=10,
+    font=(FONT_FAMILY, 12, "bold"),
+    fg_color=DANGER_BG,
+    hover_color=DANGER_HV,
+    border_width=1,
+    border_color=DANGER_TEXT,
+    text_color=DANGER_TEXT,
+)
+quick_undo_btn.pack_forget()
+
+# 5. Нижние кнопки (белые с рамкой, как «Нормы заготовок сырья»)
+actions_row = ctk.CTkFrame(main_frame, fg_color="transparent")
+actions_row.pack(fill="x", padx=18, pady=(0, 6))
+actions_row.grid_columnconfigure((0, 1), weight=1)
+
+ctk.CTkButton(
+    actions_row,
+    text="История выдач",
+    command=show_history,
+    height=40,
+    corner_radius=10,
+    font=F_ROW,
+    fg_color=CARD,
+    hover_color=INPUT_HV,
+    border_width=1,
+    border_color=BORDER,
+    text_color=TEXT,
+).grid(row=0, column=0, sticky="ew", padx=(0, 5))
+
+ctk.CTkButton(
+    actions_row,
+    text="Обновить данные",
+    command=lambda: reload_async(),
+    height=40,
+    corner_radius=10,
+    font=F_ROW,
+    fg_color=CARD,
+    hover_color=INPUT_HV,
+    border_width=1,
+    border_color=BORDER,
+    text_color=TEXT,
+).grid(row=0, column=1, sticky="ew", padx=(5, 0))
+
+# Появляется только когда на GitHub/в манифесте есть сборка новее текущей
+btn_app_update = ctk.CTkButton(
+    main_frame,
+    text="Обновить программу",
+    command=apply_pending_update,
+    height=36,
+    corner_radius=10,
+    font=F_ROW,
+    fg_color=CARD,
+    hover_color=INPUT_HV,
+    border_width=1,
+    border_color=BORDER,
+    text_color=TEXT,
+)
+
+# Синяя ссылка, как «Скачать сервис уведомлений»
+ctk.CTkButton(
+    main_frame,
+    text="Памятка менеджеру",
+    command=show_memo,
+    height=32,
+    corner_radius=8,
+    font=F_ROW,
+    fg_color="transparent",
+    hover_color=INPUT_HV,
+    text_color=BLUE,
+).pack(pady=(0, 4))
+
+# 6. Подвал
+ctk.CTkLabel(
+    main_frame,
+    text=f"{APP_VERSION}  •  by Ивулин Е.Н.",
+    font=F_HINT,
+    text_color=MUTED,
+).pack(side="bottom", pady=(0, 12))
+
+# ---------- ВСПЛЫВАЮЩАЯ ШПАРГАЛКА НА «?» ----------
+tooltip = ctk.CTkFrame(app, fg_color=CARD, corner_radius=12,
+                       border_width=1, border_color=BORDER)
+ctk.CTkLabel(tooltip, text=TOOLTIP_TEXT, font=F_SMALL,
+             justify="left", wraplength=310,
+             text_color=TEXT).pack(padx=14, pady=12)
+
+tooltip_job = [None]
+
+
+def hide_tooltip_now():
+    tooltip_job[0] = None
+    tooltip.place_forget()
+
+
+def show_tooltip():
+    if tooltip_job[0]:
+        app.after_cancel(tooltip_job[0])
+        tooltip_job[0] = None
+    tooltip.place(x=75, y=46)
+    tooltip.lift()
+
+
+def schedule_tooltip_hide():
+    if tooltip_job[0] is None:
+        tooltip_job[0] = app.after(250, hide_tooltip_now)
+
+
+def cancel_tooltip_hide():
+    if tooltip_job[0]:
+        app.after_cancel(tooltip_job[0])
+        tooltip_job[0] = None
+
+
+btn_help.bind("<Enter>", lambda e: show_tooltip())
+btn_help.bind("<Leave>", lambda e: schedule_tooltip_hide())
+tooltip.bind("<Enter>", lambda e: cancel_tooltip_hide())
+tooltip.bind("<Leave>", lambda e: schedule_tooltip_hide())
+
+app.bind("<Button-1>", start_move)
+app.bind("<B1-Motion>", do_move)
+app.bind("<Unmap>", on_unmap)
+app.bind("<" + "Map>", on_map)
+
+enable_taskbar()
+app.after(60_000, _tick_date)
+threading.Thread(target=write_worker, daemon=True).start()
+threading.Thread(target=hotkey_watcher, daemon=True).start()
+threading.Thread(target=init_backend, daemon=True).start()
+
+app.mainloop()

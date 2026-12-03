@@ -1,0 +1,7 @@
+﻿service_key.json
+token_cache.json
+build/
+dist/
+*.spec
+__pycache__/
+*.pyc
