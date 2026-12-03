@@ -16,7 +16,7 @@ from google.auth.transport.requests import AuthorizedSession, Request
 from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
 
-APP_VERSION = "Сборка v34"
+APP_VERSION = "Сборка v35"
 print(APP_VERSION)
 
 BASE_DIR = (os.path.dirname(sys.executable)
@@ -291,12 +291,14 @@ def check_for_updates_background():
 
 def _launch_exe_replacement(new_exe_path, target_exe_path):
     prev_exe_path = os.path.splitext(target_exe_path)[0] + "_prev.exe"
+    log_path = os.path.join(BASE_DIR, "dodo_lunch_update.log")
     bat_path = os.path.join(os.environ.get("TEMP", BASE_DIR), "dodo_lunch_update.bat")
     pid = os.getpid()
 
     bat_lines = [
         "@echo off",
         "chcp 65001 >nul",
+        f'echo [%date% %time%] Start update PID={pid} > "{log_path}"',
         ":wait_pid",
         f'tasklist /FI "PID eq {pid}" 2>nul | find /I "{pid}" >nul',
         "if not errorlevel 1 (",
@@ -304,10 +306,22 @@ def _launch_exe_replacement(new_exe_path, target_exe_path):
         "    goto wait_pid",
         ")",
         "timeout /t 1 /nobreak >nul",
-        f'if exist "{prev_exe_path}" del /f /q "{prev_exe_path}"',
-        f'if exist "{target_exe_path}" move /y "{target_exe_path}" "{prev_exe_path}" >nul',
-        f'move /y "{new_exe_path}" "{target_exe_path}" >nul',
+        f'if exist "{prev_exe_path}" del /f /q "{prev_exe_path}" >> "{log_path}" 2>&1',
+        ":try_move_old",
+        f'if exist "{target_exe_path}" move /y "{target_exe_path}" "{prev_exe_path}" >> "{log_path}" 2>&1',
+        "if errorlevel 1 (",
+        "    timeout /t 1 /nobreak >nul",
+        "    goto try_move_old",
+        ")",
+        f'move /y "{new_exe_path}" "{target_exe_path}" >> "{log_path}" 2>&1',
+        "if errorlevel 1 (",
+        f'    echo [%date% %time%] ERROR moving new exe >> "{log_path}"',
+        f'    if exist "{prev_exe_path}" move /y "{prev_exe_path}" "{target_exe_path}" >> "{log_path}" 2>&1',
+        "    goto finish",
+        ")",
+        f'echo [%date% %time%] Starting new exe >> "{log_path}"',
         f'start "" "{target_exe_path}"',
+        ":finish",
         'del /f /q "%~f0"',
     ]
 
@@ -342,6 +356,7 @@ def apply_pending_update():
     def worker():
         global _app_update_busy
         tmp_exe = os.path.join(BASE_DIR, "DodoLunch_new.exe")
+        keep_busy_for_restart = False
         try:
             if exe_url.lower().startswith("file://"):
                 src_path = exe_url[7:].lstrip("/")
@@ -351,20 +366,36 @@ def apply_pending_update():
                 with open(exe_url, "rb") as src_f, open(tmp_exe, "wb") as dst_f:
                     dst_f.write(src_f.read())
             else:
-                with requests.get(exe_url, stream=True, timeout=30) as r:
+                with requests.get(exe_url, stream=True, timeout=(15, 60)) as r:
                     r.raise_for_status()
+                    total_size = int(r.headers.get("Content-Length") or 0)
+                    downloaded = 0
+                    last_pct = -1
                     with open(tmp_exe, "wb") as dst_f:
-                        for chunk in r.iter_content(chunk_size=65536):
+                        for chunk in r.iter_content(chunk_size=131072):
                             if chunk:
                                 dst_f.write(chunk)
+                                downloaded += len(chunk)
+                                if total_size > 0:
+                                    pct = int(downloaded * 100 / total_size)
+                                    if pct >= last_pct + 10 or pct == 100:
+                                        last_pct = pct
+                                        app.after(
+                                            0,
+                                            lambda p=pct, v=remote_ver: flash(
+                                                f"Скачиваю обновление ({v}): {p}%…", BLUE
+                                            ),
+                                        )
 
             if not os.path.exists(tmp_exe) or os.path.getsize(tmp_exe) < 100_000:
                 raise RuntimeError("Скачанный файл повреждён или пуст")
 
+            keep_busy_for_restart = True
+
             def restart_ui():
                 flash("Обновление скачано, перезапускаю…", SUCCESS)
                 _launch_exe_replacement(tmp_exe, sys.executable)
-                app.after(200, app.destroy)
+                app.after(300, app.destroy)
 
             app.after(0, restart_ui)
 
@@ -381,8 +412,9 @@ def apply_pending_update():
 
             app.after(0, err_ui)
         finally:
-            with _app_update_lock:
-                _app_update_busy = False
+            if not keep_busy_for_restart:
+                with _app_update_lock:
+                    _app_update_busy = False
 
     threading.Thread(target=worker, daemon=True).start()
 
