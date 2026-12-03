@@ -16,7 +16,7 @@ from google.auth.transport.requests import AuthorizedSession, Request
 from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
 
-APP_VERSION = "Сборка v33"
+APP_VERSION = "Сборка v34"
 print(APP_VERSION)
 
 BASE_DIR = (os.path.dirname(sys.executable)
