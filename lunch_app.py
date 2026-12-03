@@ -16,7 +16,7 @@ from google.auth.transport.requests import AuthorizedSession, Request
 from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
 
-APP_VERSION = "Сборка v37"
+APP_VERSION = "Сборка v38"
 print(APP_VERSION)
 
 BASE_DIR = (os.path.dirname(sys.executable)
@@ -290,46 +290,91 @@ def check_for_updates_background():
 
 
 def _launch_exe_replacement(new_exe_path, target_exe_path):
+    app_dir = os.path.dirname(os.path.abspath(target_exe_path))
     prev_exe_path = os.path.splitext(target_exe_path)[0] + "_prev.exe"
-    log_path = os.path.join(BASE_DIR, "dodo_lunch_update.log")
-    bat_path = os.path.join(os.environ.get("TEMP", BASE_DIR), "dodo_lunch_update.bat")
+    log_path = os.path.join(app_dir, "dodo_lunch_update.log")
+    bat_path = os.path.join(os.environ.get("TEMP", app_dir), "dodo_lunch_update.bat")
     pid = os.getpid()
 
     bat_lines = [
         "@echo off",
         "chcp 65001 >nul",
-        f'echo [%date% %time%] Start update PID={pid} > "{log_path}"',
-        ":wait_pid",
-        f'tasklist /FI "PID eq {pid}" 2>nul | find /I "{pid}" >nul',
-        "if not errorlevel 1 (",
-        "    timeout /t 1 /nobreak >nul",
-        "    goto wait_pid",
-        ")",
-        "timeout /t 1 /nobreak >nul",
-        f'if exist "{prev_exe_path}" del /f /q "{prev_exe_path}" >> "{log_path}" 2>&1',
-        ":try_move_old",
-        f'if exist "{target_exe_path}" move /y "{target_exe_path}" "{prev_exe_path}" >> "{log_path}" 2>&1',
-        "if errorlevel 1 (",
-        "    timeout /t 1 /nobreak >nul",
-        "    goto try_move_old",
-        ")",
-        f'move /y "{new_exe_path}" "{target_exe_path}" >> "{log_path}" 2>&1',
-        "if errorlevel 1 (",
-        f'    echo [%date% %time%] ERROR moving new exe >> "{log_path}"',
-        f'    if exist "{prev_exe_path}" move /y "{prev_exe_path}" "{target_exe_path}" >> "{log_path}" 2>&1',
-        "    goto finish",
-        ")",
-        f'echo [%date% %time%] Starting new exe >> "{log_path}"',
-        f'start "" "{target_exe_path}"',
-        ":finish",
-        'del /f /q "%~f0"',
+        "setlocal EnableExtensions",
+        f'set "APP_DIR={app_dir}"',
+        f'set "NEW_EXE={new_exe_path}"',
+        f'set "TARGET_EXE={target_exe_path}"',
+        f'set "PREV_EXE={prev_exe_path}"',
+        f'set "LOG_FILE={log_path}"',
+        f'set "OLD_PID={pid}"',
+        'echo [%date% %time%] Start update PID=%OLD_PID% >> "%LOG_FILE%"',
+        'if not exist "%NEW_EXE%" (',
+        '    echo [%date% %time%] ERROR: New file missing >> "%LOG_FILE%"',
+        '    goto cleanup',
+        ')',
+        'set /a WAIT_TRIES=0',
+        ':wait_pid',
+        'tasklist /FI "PID eq %OLD_PID%" /FO CSV 2>nul | findstr /I /C:"\\"%OLD_PID%\\"" >nul',
+        'if not errorlevel 1 (',
+        '    set /a WAIT_TRIES+=1',
+        '    if %WAIT_TRIES% GEQ 30 (',
+        '        taskkill /PID %OLD_PID% /F >nul 2>&1',
+        '        ping -n 2 127.0.0.1 >nul',
+        '        goto after_wait',
+        '    )',
+        '    ping -n 2 127.0.0.1 >nul',
+        '    goto wait_pid',
+        ')',
+        ':after_wait',
+        'ping -n 3 127.0.0.1 >nul',
+        'if exist "%PREV_EXE%" del /f /q "%PREV_EXE%" >> "%LOG_FILE%" 2>&1',
+        'set /a MOVE_OLD_TRIES=0',
+        ':try_move_old',
+        'if exist "%TARGET_EXE%" (',
+        '    move /y "%TARGET_EXE%" "%PREV_EXE%" >> "%LOG_FILE%" 2>&1',
+        '    if errorlevel 1 (',
+        '        set /a MOVE_OLD_TRIES+=1',
+        '        if %MOVE_OLD_TRIES% GEQ 15 (',
+        '            echo [%date% %time%] ERROR moving old exe >> "%LOG_FILE%"',
+        '            goto cleanup',
+        '        )',
+        '        ping -n 2 127.0.0.1 >nul',
+        '        goto try_move_old',
+        '    )',
+        ')',
+        'set /a MOVE_NEW_TRIES=0',
+        ':try_move_new',
+        'move /y "%NEW_EXE%" "%TARGET_EXE%" >> "%LOG_FILE%" 2>&1',
+        'if errorlevel 1 (',
+        '    set /a MOVE_NEW_TRIES+=1',
+        '    if %MOVE_NEW_TRIES% GEQ 15 (',
+        '        echo [%date% %time%] ERROR moving new exe >> "%LOG_FILE%"',
+        '        if exist "%PREV_EXE%" move /y "%PREV_EXE%" "%TARGET_EXE%" >> "%LOG_FILE%" 2>&1',
+        '        goto cleanup',
+        '    )',
+        '    ping -n 2 127.0.0.1 >nul',
+        '    goto try_move_new',
+        ')',
+        'ping -n 3 127.0.0.1 >nul',
+        'cd /d "%APP_DIR%"',
+        'echo [%date% %time%] Starting new exe >> "%LOG_FILE%"',
+        'start "" "%TARGET_EXE%"',
+        ':cleanup',
+        'del /f /q "%~f0" >nul 2>&1',
+        'endlocal',
     ]
 
     with open(bat_path, "w", encoding="utf-8") as f:
         f.write("\r\n".join(bat_lines))
 
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    subprocess.Popen(["cmd.exe", "/c", bat_path], creationflags=creationflags)
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+        subprocess, "DETACHED_PROCESS", 0
+    )
+    subprocess.Popen(
+        ["cmd.exe", "/c", bat_path],
+        cwd=app_dir,
+        creationflags=creationflags,
+        close_fds=True,
+    )
 
 
 def apply_pending_update():
