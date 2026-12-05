@@ -1,10 +1,11 @@
-import os
+﻿import os
 import re
 import sys
 import json
 import time
 import queue
 import ctypes
+import hashlib
 import subprocess
 import threading
 import tkinter as tk
@@ -16,40 +17,102 @@ from google.auth.transport.requests import AuthorizedSession, Request
 from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
 
-APP_VERSION = "Сборка v38"
+APP_VERSION = "Сборка v39"
 print(APP_VERSION)
 
 BASE_DIR = (os.path.dirname(sys.executable)
             if getattr(sys, "frozen", False)
             else os.path.dirname(os.path.abspath(__file__)))
 
-SHEET_KEY = "1xkA67lom69TTc0s7-61mqj-UhHY34mOZA1s0i5wAyjk"
+# ID таблицы берётся из config.json рядом с программой: {"sheet_key": "..."}
+# Так одна и та же сборка работает с таблицей любой пиццерии.
+_DEFAULT_SHEET_KEY = "1xkA67lom69TTc0s7-61mqj-UhHY34mOZA1s0i5wAyjk"
+
+
+def _load_sheet_key():
+    try:
+        with open(os.path.join(BASE_DIR, "config.json"), "r", encoding="utf-8-sig") as f:
+            key = str(json.load(f).get("sheet_key", "")).strip()
+        if key:
+            return key
+    except Exception:
+        pass
+    return _DEFAULT_SHEET_KEY
+
+
+SHEET_KEY = _load_sheet_key()
+
 SHEETS_API = f"https://sheets.googleapis.com/v4/spreadsheets/{SHEET_KEY}"
 KEY_FILE = os.path.join(BASE_DIR, "service_key.json")
 TOKEN_CACHE_FILE = os.path.join(BASE_DIR, "token_cache.json")
 ICON_PATH = os.path.join(getattr(sys, "_MEIPASS", BASE_DIR), "icon.ico")
 
-# Пример: "https://github.com/USERNAME/REPO/releases/latest/download/version.json"
-# или "https://raw.githubusercontent.com/USERNAME/REPO/main/version.json"
 UPDATE_MANIFEST_URL = "https://github.com/Same911/dodo-lunch/releases/latest/download/version.json"
 
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
 ]
 
+# ---------- РАЗВЁРНУТЫЙ ЛОГ ПРИЛОЖЕНИЯ ----------
+_APP_LOG_PATH = os.path.join(os.environ.get("TEMP", BASE_DIR), "dodo_lunch_app.log")
+_APP_LOG_LOCK = threading.Lock()
+
+
+def app_log(msg):
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+    pid = os.getpid()
+    line = f"[{ts}] [PID={pid}] [{APP_VERSION}] {msg}"
+    with _APP_LOG_LOCK:
+        try:
+            with open(_APP_LOG_PATH, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except Exception:
+            pass
+    try:
+        print(line)
+    except Exception:
+        pass
+
+
+def _update_lock_path_for_dir(target_dir):
+    norm = os.path.normcase(os.path.abspath(target_dir or BASE_DIR))
+    digest = hashlib.sha1(norm.encode("utf-8")).hexdigest()[:12]
+    temp_root = os.environ.get("TEMP", norm)
+    return os.path.join(temp_root, f"dodo_lunch_updating_{digest}.lock")
+
+
+def _wait_if_update_in_progress():
+    """Если идёт замена файлов, не пускаем старую версию и ждём окончания."""
+    if not getattr(sys, "frozen", False):
+        return
+    lock_path = _update_lock_path_for_dir(BASE_DIR)
+    if not os.path.exists(lock_path):
+        return
+    app_log(f"Update lock detected at {lock_path}, holding startup until auto-restart completes")
+    deadline = time.monotonic() + 45.0
+    while os.path.exists(lock_path) and time.monotonic() < deadline:
+        time.sleep(0.15)
+    time.sleep(0.25)
+    app_log("Update lock cleared, continuing startup")
+
+
+_wait_if_update_in_progress()
+
 # Отделяем окно на панели задач от стандартной иконки Python
 if sys.platform == "win32":
     try:
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("dodo.lunch.app")
-    except Exception:
-        pass
+    except Exception as e:
+        app_log(f"SetCurrentProcessExplicitAppUserModelID warning: {e}")
 
 # ---------- НАСТРАИВАЕМЫЕ ПРАВИЛА ----------
 CUTOFF_HOUR = 7            # рабочий день живёт с 7:00 до 7:00
 MAX_CODES_PER_DAY = 1      # сколько кодов положено за рабочий день
 HISTORY_LIMIT = 15         # сколько последних выдач показывать в истории
 STATUS_TTL_MS = 4000       # сколько мс висит статусное сообщение
-HTTP_TIMEOUT_SEC = 4       # таймаут одного запроса к Google API (дальше ретрай)
+HTTP_TIMEOUT_SEC = 12      # таймаут одного запроса к Google API (дальше ретрай)
+UPDATE_CHECK_TIMEOUT_SEC = 8.0   # таймаут попытки манифеста обновления
+UPDATE_POLL_INTERVAL_SEC = 15    # проверять новый релиз каждые 15 сек, пока не найдено обновление
 # -------------------------------------------
 
 # ---------- ПАЛИТРА DODO IS (LIGHT) ----------
@@ -228,7 +291,11 @@ _last_issued_person = None
 
 _app_update_busy = False
 _app_update_lock = threading.Lock()
+_update_lock_active = False
+_update_check_done = threading.Event()
 _pending_update = None  # {"version": str, "exe_url": str}
+_update_watcher_started = False
+_update_watcher_lock = threading.Lock()
 
 
 def _parse_version_num(ver_str):
@@ -238,154 +305,417 @@ def _parse_version_num(ver_str):
 
 def _read_manifest(manifest_url):
     url = manifest_url.strip()
+    t0 = time.perf_counter()
     if url.lower().startswith("file://"):
         local_path = url[7:].lstrip("/")
         with open(local_path, "r", encoding="utf-8") as f:
-            return json.load(f)
+            data = json.load(f)
+        app_log(f"Manifest read from file:// in {(time.perf_counter()-t0)*1000:.0f} ms")
+        return data
     if os.path.exists(url):
         with open(url, "r", encoding="utf-8") as f:
-            return json.load(f)
-    resp = requests.get(url, timeout=HTTP_TIMEOUT_SEC)
+            data = json.load(f)
+        app_log(f"Manifest read from local path in {(time.perf_counter()-t0)*1000:.0f} ms")
+        return data
+    sep = "&" if "?" in url else "?"
+    bust_url = f"{url}{sep}t={int(time.time())}"
+    app_log(f"Fetching manifest: {bust_url}")
+    with requests.Session() as sess:
+        resp = sess.get(
+            bust_url,
+            timeout=(4.0, UPDATE_CHECK_TIMEOUT_SEC),
+            allow_redirects=True,
+            headers={
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache",
+                "User-Agent": "DodoLunch-Updater",
+            },
+        )
+    elapsed_ms = (time.perf_counter() - t0) * 1000
+    app_log(f"Manifest HTTP {resp.status_code} in {elapsed_ms:.0f} ms, bytes={len(resp.content)}")
     resp.raise_for_status()
     return resp.json()
 
 
-def show_update_button(remote_ver):
+def _flash_sticky(text, color=TEXT):
+    """Показывает важное сообщение статуса обновления без автостирания."""
+    if _flash_job[0] is not None:
+        try:
+            app.after_cancel(_flash_job[0])
+        except Exception:
+            pass
+        _flash_job[0] = None
     try:
-        label = f"Обновить программу ({remote_ver})" if remote_ver else "Обновить программу"
+        status_label.configure(text=text, text_color=color)
+    except tk.TclError:
+        pass
+
+
+def _sync_issue_button_state():
+    try:
+        if _pending_update or _update_lock_active or _app_update_busy or _issue_busy:
+            btn_issue.configure(state="disabled")
+            return
+        if not _update_check_done.is_set():
+            btn_issue.configure(state="disabled", text="Проверяю обнову…")
+            return
+        btn_issue.configure(state="normal", text="Выдать промокод")
+    except tk.TclError:
+        pass
+
+
+def _set_update_only_mode(enabled):
+    """Блокирует всё кроме кнопки обновления, пока доступно обновление."""
+    global _update_lock_active
+    _update_lock_active = bool(enabled)
+    state_val = "disabled" if enabled else "normal"
+    for widget in (btn_issue, btn_close, seg, btn_history, btn_reload, btn_memo):
+        try:
+            widget.configure(state=state_val)
+        except tk.TclError:
+            pass
+    try:
+        combo.configure(state="disabled" if enabled else "readonly")
+    except tk.TclError:
+        pass
+    if not enabled:
+        _sync_issue_button_state()
+
+
+def _block_if_update_required():
+    if (_pending_update or _update_lock_active) and not _app_update_busy:
+        _flash_sticky("Сначала обновите программу", DODO)
+        return True
+    if _app_update_busy:
+        return True
+    return False
+
+
+def show_update_button(remote_ver):
+    app_log(f"Showing update button for remote_ver={remote_ver!r}")
+    try:
+        label = f"Обновить ({remote_ver})" if remote_ver else "Обновить программу"
         btn_app_update.configure(state="normal", text=label)
         if not btn_app_update.winfo_ismapped():
             btn_app_update.pack(fill="x", padx=18, pady=(2, 4))
-    except tk.TclError:
-        pass
+        _set_update_only_mode(True)
+        _flash_sticky(
+            f"Доступно обновление ({remote_ver})" if remote_ver else "Доступно обновление",
+            DODO,
+        )
+    except tk.TclError as e:
+        app_log(f"show_update_button TclError: {e}")
 
 
 def hide_update_button():
     try:
         btn_app_update.pack_forget()
+        if not _app_update_busy:
+            _set_update_only_mode(False)
     except tk.TclError:
         pass
 
 
-def check_for_updates_background():
+def _check_updates_once():
     global _pending_update
     if not getattr(sys, "frozen", False) or not UPDATE_MANIFEST_URL.strip():
+        app_log("Update check skipped (not frozen or empty manifest URL)")
+        return False
+    data = _read_manifest(UPDATE_MANIFEST_URL)
+    remote_ver = str(data.get("version") or data.get("tag_name") or "").strip()
+    exe_url = str(
+        data.get("exe_url") or data.get("download_url") or data.get("browser_download_url") or ""
+    ).strip()
+    local_num = _parse_version_num(APP_VERSION)
+    remote_num = _parse_version_num(remote_ver)
+    app_log(f"Parsed versions: local={APP_VERSION!r} ({local_num}), remote={remote_ver!r} ({remote_num}), exe_url={exe_url!r}")
+    if not exe_url:
+        app_log("Manifest has no exe_url")
+        return True
+    if remote_num > local_num:
+        _pending_update = {"version": remote_ver, "exe_url": exe_url}
+        app.after(0, lambda v=remote_ver: show_update_button(v))
+    else:
+        _pending_update = None
+        app.after(0, hide_update_button)
+    return True
+
+
+def check_for_updates_background():
+    found_or_checked = False
+    for attempt in range(2):
+        try:
+            app_log(f"Update check attempt {attempt + 1}/2 started")
+            if _check_updates_once():
+                found_or_checked = True
+                break
+        except Exception as e:
+            app_log(f"Update check attempt {attempt + 1}/2 failed: {type(e).__name__}: {e}")
+            if attempt == 0:
+                time.sleep(0.2)
+    _update_check_done.set()
+    app.after(0, _sync_issue_button_state)
+    if not found_or_checked and not _pending_update:
+        app.after(0, lambda: flash("GitHub не ответил сразу — проверю снова", DODO))
+
+
+def _update_watcher_loop():
+    while True:
+        time.sleep(UPDATE_POLL_INTERVAL_SEC)
+        if _pending_update:
+            continue
+        try:
+            app_log("Periodic update poll triggered")
+            _check_updates_once()
+        except Exception as e:
+            app_log(f"Periodic update poll failed: {type(e).__name__}: {e}")
+
+
+def start_update_watcher():
+    global _update_watcher_started
+    if not getattr(sys, "frozen", False) or not UPDATE_MANIFEST_URL.strip():
+        _update_check_done.set()
+        app.after(0, _sync_issue_button_state)
         return
-    try:
-        data = _read_manifest(UPDATE_MANIFEST_URL)
-        remote_ver = str(data.get("version") or data.get("tag_name") or "").strip()
-        exe_url = str(
-            data.get("exe_url") or data.get("download_url") or data.get("browser_download_url") or ""
-        ).strip()
-        if not exe_url:
+    with _update_watcher_lock:
+        if _update_watcher_started:
             return
-        if _parse_version_num(remote_ver) > _parse_version_num(APP_VERSION):
-            _pending_update = {"version": remote_ver, "exe_url": exe_url}
-            app.after(0, lambda v=remote_ver: show_update_button(v))
-        else:
-            _pending_update = None
-            app.after(0, hide_update_button)
-    except Exception:
-        pass
+        _update_watcher_started = True
+    app_log(f"Starting update watcher every {UPDATE_POLL_INTERVAL_SEC}s")
+    threading.Thread(target=_update_watcher_loop, daemon=True).start()
 
 
-def _launch_exe_replacement(new_exe_path, target_exe_path):
+def _launch_exe_replacement(package_path, target_exe_path):
     app_dir = os.path.dirname(os.path.abspath(target_exe_path))
-    prev_exe_path = os.path.splitext(target_exe_path)[0] + "_prev.exe"
+    target_name = os.path.basename(target_exe_path)
+    target_stem = os.path.splitext(target_name)[0]
+    temp_root = os.environ.get("TEMP", app_dir)
+    unpack_dir = os.path.join(temp_root, "DodoLunch_unpack")
+    lock_path = _update_lock_path_for_dir(app_dir)
     log_path = os.path.join(app_dir, "dodo_lunch_update.log")
-    bat_path = os.path.join(os.environ.get("TEMP", app_dir), "dodo_lunch_update.bat")
+    bat_path = os.path.join(temp_root, "dodo_lunch_update.bat")
+    ps_path = os.path.join(temp_root, "dodo_lunch_copy.ps1")
     pid = os.getpid()
+
+    try:
+        with open(lock_path, "w", encoding="utf-8") as lf:
+            lf.write(str(pid))
+        app_log(f"Created update lock: {lock_path}")
+    except Exception as e:
+        app_log(f"Failed to create update lock: {e}")
+
+    app_log(f"Preparing replacement: pkg={package_path}, target={target_exe_path}, app_dir={app_dir}, bat={bat_path}, ps={ps_path}")
+
+    ps_lines = [
+        "$ErrorActionPreference = 'Stop'",
+        f"$src = '{unpack_dir}'",
+        f"$dst = '{app_dir}'",
+        f"$targetName = '{target_name}'",
+        f"$targetStem = '{target_stem}'",
+        f"$oldPid = {pid}",
+        "",
+        "Write-Output ('[PS] Killing oldPid=' + $oldPid + ' and procs=' + $targetStem)",
+        "for ($i = 0; $i -lt 50; $i++) {",
+        "    Stop-Process -Id $oldPid -Force -ErrorAction SilentlyContinue",
+        "    $procs = Get-Process -Name $targetStem -ErrorAction SilentlyContinue",
+        "    if (-not $procs) { break }",
+        "    $procs | ForEach-Object { Write-Output ('[PS] Stopping proc PID=' + $_.Id + ' Path=' + $_.Path); Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }",
+        "    Start-Sleep -Milliseconds 120",
+        "}",
+        "$rem = Get-Process -Name $targetStem -ErrorAction SilentlyContinue",
+        "if ($rem) { Write-Output ('[PS] WARNING remaining procs count=' + @($rem).Count) } else { Write-Output '[PS] All old procs stopped' }",
+        "Start-Sleep -Milliseconds 150",
+        "",
+        "if (Test-Path (Join-Path $src 'DodoLunch\\DodoLunch.exe')) {",
+        "    $src = Join-Path $src 'DodoLunch'",
+        "}",
+        "Write-Output ('[PS] Source dir=' + $src + ' -> Dest dir=' + $dst)",
+        "",
+        "$srcExe = Join-Path $src $targetName",
+        "$srcInternal = Join-Path $src '_internal'",
+        "if (-not (Test-Path $srcExe)) {",
+        "    throw 'Unpacked exe not found'",
+        "}",
+        "$sInfo = Get-Item -LiteralPath $srcExe",
+        "Write-Output ('[PS] SRC_EXE: ' + $sInfo.FullName + ' | ' + $sInfo.LastWriteTime + ' | ' + $sInfo.Length)",
+        "",
+        "$dstInternal = Join-Path $dst '_internal'",
+        "if (Test-Path $srcInternal) {",
+        "    if (-not (Test-Path $dstInternal)) {",
+        "        New-Item -ItemType Directory -Path $dstInternal -Force | Out-Null",
+        "    }",
+        "    Get-ChildItem -LiteralPath $srcInternal -Force | ForEach-Object {",
+        "        if ($_.Name -ne 'service_key.json' -and $_.Name -ne 'token_cache.json') {",
+        "            Copy-Item -LiteralPath $_.FullName -Destination $dstInternal -Recurse -Force -ErrorAction Stop",
+        "        }",
+        "    }",
+        "    Write-Output '[PS] _internal copied'",
+        "}",
+        "",
+        "Get-ChildItem -LiteralPath $src -Force | ForEach-Object {",
+        "    if ($_.Name -ne '_internal' -and $_.Name -ne $targetName -and $_.Name -ne 'service_key.json' -and $_.Name -ne 'token_cache.json') {",
+        "        Copy-Item -LiteralPath $_.FullName -Destination $dst -Recurse -Force -ErrorAction Stop",
+        "    }",
+        "}",
+        "Write-Output '[PS] Root extra files copied'",
+        "",
+        "$dstExe = Join-Path $dst $targetName",
+        "$stageExe = Join-Path $dst ($targetName + '.new')",
+        "Copy-Item -LiteralPath $srcExe -Destination $stageExe -Force -ErrorAction Stop",
+        "Move-Item -LiteralPath $stageExe -Destination $dstExe -Force -ErrorAction Stop",
+        "$info = Get-Item -LiteralPath $dstExe",
+        "Write-Output ('UPDATED_EXE: ' + $info.FullName + ' | ' + $info.LastWriteTime + ' | ' + $info.Length)",
+    ]
 
     bat_lines = [
         "@echo off",
         "chcp 65001 >nul",
         "setlocal EnableExtensions",
         f'set "APP_DIR={app_dir}"',
-        f'set "NEW_EXE={new_exe_path}"',
-        f'set "TARGET_EXE={target_exe_path}"',
-        f'set "PREV_EXE={prev_exe_path}"',
+        f'set "TARGET_NAME={target_name}"',
+        f'set "PKG_PATH={package_path}"',
+        f'set "UNPACK_DIR={unpack_dir}"',
+        f'set "LOCK_FILE={lock_path}"',
+        f'set "PS_SCRIPT={ps_path}"',
         f'set "LOG_FILE={log_path}"',
         f'set "OLD_PID={pid}"',
-        'echo [%date% %time%] Start update PID=%OLD_PID% >> "%LOG_FILE%"',
-        'if not exist "%NEW_EXE%" (',
-        '    echo [%date% %time%] ERROR: New file missing >> "%LOG_FILE%"',
+        'echo [%date% %time%] Start update PID=%OLD_PID% > "%LOG_FILE%"',
+        'if not exist "%PKG_PATH%" (',
+        '    echo [%date% %time%] ERROR: Package missing >> "%LOG_FILE%"',
         '    goto cleanup',
         ')',
-        'set /a WAIT_TRIES=0',
-        ':wait_pid',
-        'tasklist /FI "PID eq %OLD_PID%" /FO CSV 2>nul | findstr /I /C:"\\"%OLD_PID%\\"" >nul',
-        'if not errorlevel 1 (',
-        '    set /a WAIT_TRIES+=1',
-        '    if %WAIT_TRIES% GEQ 30 (',
-        '        taskkill /PID %OLD_PID% /F >nul 2>&1',
-        '        ping -n 2 127.0.0.1 >nul',
-        '        goto after_wait',
-        '    )',
-        '    ping -n 2 127.0.0.1 >nul',
-        '    goto wait_pid',
-        ')',
-        ':after_wait',
-        'ping -n 3 127.0.0.1 >nul',
-        'if exist "%PREV_EXE%" del /f /q "%PREV_EXE%" >> "%LOG_FILE%" 2>&1',
-        'set /a MOVE_OLD_TRIES=0',
-        ':try_move_old',
-        'if exist "%TARGET_EXE%" (',
-        '    move /y "%TARGET_EXE%" "%PREV_EXE%" >> "%LOG_FILE%" 2>&1',
-        '    if errorlevel 1 (',
-        '        set /a MOVE_OLD_TRIES+=1',
-        '        if %MOVE_OLD_TRIES% GEQ 15 (',
-        '            echo [%date% %time%] ERROR moving old exe >> "%LOG_FILE%"',
-        '            goto cleanup',
-        '        )',
-        '        ping -n 2 127.0.0.1 >nul',
-        '        goto try_move_old',
-        '    )',
-        ')',
-        'set /a MOVE_NEW_TRIES=0',
-        ':try_move_new',
-        'move /y "%NEW_EXE%" "%TARGET_EXE%" >> "%LOG_FILE%" 2>&1',
+        'powershell -NoProfile -ExecutionPolicy Bypass -Command "for($i=0;$i -lt 40;$i++){ if(-not (Get-Process -Id %OLD_PID% -ErrorAction SilentlyContinue)){ break }; Start-Sleep -Milliseconds 120 }" >> "%LOG_FILE%" 2>&1',
+        'taskkill /PID %OLD_PID% /F >nul 2>&1',
+        'taskkill /IM "%TARGET_NAME%" /F >nul 2>&1',
+        'echo [%date% %time%] OLD_PID=%OLD_PID% ready for replacement >> "%LOG_FILE%"',
+        'if exist "%UNPACK_DIR%" rmdir /s /q "%UNPACK_DIR%" >nul 2>&1',
+        'mkdir "%UNPACK_DIR%" >nul 2>&1',
+        'echo [%date% %time%] Expanding archive %PKG_PATH% >> "%LOG_FILE%"',
+        'powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference=\'Stop\'; Expand-Archive -LiteralPath \'%PKG_PATH%\' -DestinationPath \'%UNPACK_DIR%\' -Force" >> "%LOG_FILE%" 2>&1',
         'if errorlevel 1 (',
-        '    set /a MOVE_NEW_TRIES+=1',
-        '    if %MOVE_NEW_TRIES% GEQ 15 (',
-        '        echo [%date% %time%] ERROR moving new exe >> "%LOG_FILE%"',
-        '        if exist "%PREV_EXE%" move /y "%PREV_EXE%" "%TARGET_EXE%" >> "%LOG_FILE%" 2>&1',
+        '    echo [%date% %time%] ERROR: Expand-Archive failed >> "%LOG_FILE%"',
+        '    goto cleanup',
+        ')',
+        'set /a COPY_TRIES=0',
+        ':try_copy',
+        'echo [%date% %time%] Running PS copy attempt #%COPY_TRIES% >> "%LOG_FILE%"',
+        'powershell -NoProfile -ExecutionPolicy Bypass -File "%PS_SCRIPT%" >> "%LOG_FILE%" 2>&1',
+        'if errorlevel 1 (',
+        '    set /a COPY_TRIES+=1',
+        '    echo [%date% %time%] Retry copy #%COPY_TRIES% failed >> "%LOG_FILE%"',
+        '    if %COPY_TRIES% GEQ 40 (',
+        '        echo [%date% %time%] ERROR: Copy files failed after retries >> "%LOG_FILE%"',
         '        goto cleanup',
         '    )',
-        '    ping -n 2 127.0.0.1 >nul',
-        '    goto try_move_new',
+        '    taskkill /IM "%TARGET_NAME%" /F >nul 2>&1',
+        '    ping -n 1 127.0.0.1 >nul',
+        '    goto try_copy',
         ')',
-        'ping -n 3 127.0.0.1 >nul',
-        'cd /d "%APP_DIR%"',
-        'echo [%date% %time%] Starting new exe >> "%LOG_FILE%"',
-        'start "" "%TARGET_EXE%"',
+        'if exist "%LOCK_FILE%" del /f /q "%LOCK_FILE%" >nul 2>&1',
+        'echo [%date% %time%] Auto-launching updated %APP_DIR%\\%TARGET_NAME% >> "%LOG_FILE%"',
+        'start "" /D "%APP_DIR%" "%APP_DIR%\\%TARGET_NAME%"',
+        'echo [%date% %time%] Update finished and auto-restarted >> "%LOG_FILE%"',
+        'goto finish',
         ':cleanup',
+        'if exist "%LOCK_FILE%" del /f /q "%LOCK_FILE%" >nul 2>&1',
+        'if exist "%APP_DIR%\\%TARGET_NAME%" start "" /D "%APP_DIR%" "%APP_DIR%\\%TARGET_NAME%"',
+        ':finish',
+        'if exist "%UNPACK_DIR%" rmdir /s /q "%UNPACK_DIR%" >nul 2>&1',
+        'if exist "%PKG_PATH%" del /f /q "%PKG_PATH%" >nul 2>&1',
+        'if exist "%PS_SCRIPT%" del /f /q "%PS_SCRIPT%" >nul 2>&1',
         'del /f /q "%~f0" >nul 2>&1',
         'endlocal',
     ]
 
+    with open(ps_path, "w", encoding="utf-8") as f:
+        f.write("\r\n".join(ps_lines))
+
     with open(bat_path, "w", encoding="utf-8") as f:
         f.write("\r\n".join(bat_lines))
 
-    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
-        subprocess, "DETACHED_PROCESS", 0
-    )
-    subprocess.Popen(
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.Popen(
         ["cmd.exe", "/c", bat_path],
         cwd=app_dir,
         creationflags=creationflags,
         close_fds=True,
     )
+    app_log(f"Spawned updater cmd PID={proc.pid}")
+
+
+def _download_archive_once(exe_url, tmp_pkg, remote_ver):
+    t0 = time.perf_counter()
+    ver_tag = f" ({remote_ver})" if remote_ver else ""
+    app_log(f"Downloading archive for {remote_ver}: {exe_url} -> {tmp_pkg}")
+    if exe_url.lower().startswith("file://"):
+        src_path = exe_url[7:].lstrip("/")
+        with open(src_path, "rb") as src_f, open(tmp_pkg, "wb") as dst_f:
+            dst_f.write(src_f.read())
+        app_log(f"Copied local file:// archive in {(time.perf_counter()-t0)*1000:.0f} ms")
+        app.after(
+            0,
+            lambda vt=ver_tag: _flash_sticky(f"Готово{vt} — перезапуск…", SUCCESS),
+        )
+        return
+    if os.path.exists(exe_url):
+        with open(exe_url, "rb") as src_f, open(tmp_pkg, "wb") as dst_f:
+            dst_f.write(src_f.read())
+        app_log(f"Copied local archive in {(time.perf_counter()-t0)*1000:.0f} ms")
+        app.after(
+            0,
+            lambda vt=ver_tag: _flash_sticky(f"Готово{vt} — перезапуск…", SUCCESS),
+        )
+        return
+
+    with requests.get(exe_url, stream=True, timeout=(15, 120)) as r:
+        r.raise_for_status()
+        total_size = int(r.headers.get("Content-Length") or 0)
+        downloaded = 0
+        last_pct = 0
+        with open(tmp_pkg, "wb") as dst_f:
+            for chunk in r.iter_content(chunk_size=524288):
+                if chunk:
+                    dst_f.write(chunk)
+                    downloaded += len(chunk)
+                    if total_size > 0:
+                        pct = min(100, int(downloaded * 100 / total_size))
+                        if pct == 100:
+                            last_pct = 100
+                            app.after(
+                                0,
+                                lambda vt=ver_tag: _flash_sticky(
+                                    f"Готово{vt} — перезапуск…", SUCCESS
+                                ),
+                            )
+                        elif pct >= last_pct + 15:
+                            last_pct = pct
+                            app.after(
+                                0,
+                                lambda p=pct, vt=ver_tag: _flash_sticky(
+                                    f"Скачиваю{vt}: {p}%", BLUE
+                                ),
+                            )
+        if total_size <= 0:
+            app.after(
+                0,
+                lambda vt=ver_tag: _flash_sticky(
+                    f"Готово{vt} — перезапуск…", SUCCESS
+                ),
+            )
+    app_log(f"Downloaded {downloaded} bytes (total_size={total_size}) in {(time.perf_counter()-t0)*1000:.0f} ms")
 
 
 def apply_pending_update():
     global _app_update_busy
     if not getattr(sys, "frozen", False) or not _pending_update:
+        app_log("apply_pending_update ignored (not frozen or no _pending_update)")
         return
 
     with _writes_lock:
         rem = _pending_writes
     if rem > 0:
-        flash(f"Подождите, идёт запись в таблицу (осталось: {rem})…", DODO)
+        app_log(f"apply_pending_update deferred due to _pending_writes={rem}")
+        flash(f"Сохраняю данные ({rem})…", DODO)
         return
 
     with _app_update_lock:
@@ -395,65 +725,74 @@ def apply_pending_update():
 
     remote_ver = _pending_update["version"]
     exe_url = _pending_update["exe_url"]
+    ver_tag = f" ({remote_ver})" if remote_ver else ""
+    app_log(f"User triggered update to {remote_ver} from {exe_url}")
+    _set_update_only_mode(True)
     btn_app_update.configure(state="disabled", text="Скачиваю…")
-    flash(f"Скачиваю обновление ({remote_ver})…", BLUE)
+    _flash_sticky(f"Скачиваю{ver_tag}: 0%", BLUE)
 
     def worker():
         global _app_update_busy
-        tmp_exe = os.path.join(BASE_DIR, "DodoLunch_new.exe")
+        temp_root = os.environ.get("TEMP", BASE_DIR)
+        tmp_pkg = os.path.join(temp_root, "DodoLunch_update.zip")
         keep_busy_for_restart = False
         try:
-            if exe_url.lower().startswith("file://"):
-                src_path = exe_url[7:].lstrip("/")
-                with open(src_path, "rb") as src_f, open(tmp_exe, "wb") as dst_f:
-                    dst_f.write(src_f.read())
-            elif os.path.exists(exe_url):
-                with open(exe_url, "rb") as src_f, open(tmp_exe, "wb") as dst_f:
-                    dst_f.write(src_f.read())
-            else:
-                with requests.get(exe_url, stream=True, timeout=(15, 60)) as r:
-                    r.raise_for_status()
-                    total_size = int(r.headers.get("Content-Length") or 0)
-                    downloaded = 0
-                    last_pct = -1
-                    with open(tmp_exe, "wb") as dst_f:
-                        for chunk in r.iter_content(chunk_size=131072):
-                            if chunk:
-                                dst_f.write(chunk)
-                                downloaded += len(chunk)
-                                if total_size > 0:
-                                    pct = int(downloaded * 100 / total_size)
-                                    if pct >= last_pct + 10 or pct == 100:
-                                        last_pct = pct
-                                        app.after(
-                                            0,
-                                            lambda p=pct, v=remote_ver: flash(
-                                                f"Скачиваю обновление ({v}): {p}%…", BLUE
-                                            ),
-                                        )
+            last_err = None
+            for attempt in range(2):
+                try:
+                    _download_archive_once(exe_url, tmp_pkg, remote_ver)
+                    last_err = None
+                    break
+                except Exception as e:
+                    last_err = e
+                    app_log(f"Download attempt {attempt + 1}/2 failed: {type(e).__name__}: {e}")
+                    try:
+                        if os.path.exists(tmp_pkg):
+                            os.remove(tmp_pkg)
+                    except Exception:
+                        pass
+                    if attempt == 0:
+                        app.after(
+                            0,
+                            lambda vt=ver_tag: _flash_sticky(
+                                f"Повтор загрузки{vt}…", BLUE
+                            ),
+                        )
+                        time.sleep(0.35)
+            if last_err is not None:
+                raise last_err
 
-            if not os.path.exists(tmp_exe) or os.path.getsize(tmp_exe) < 100_000:
-                raise RuntimeError("Скачанный файл повреждён или пуст")
+            if not os.path.exists(tmp_pkg) or os.path.getsize(tmp_pkg) < 100_000:
+                raise RuntimeError("Скачанный архив повреждён или пуст")
 
             keep_busy_for_restart = True
 
             def restart_ui():
-                flash("Обновление скачано, перезапускаю…", SUCCESS)
-                _launch_exe_replacement(tmp_exe, sys.executable)
-                app.after(300, app.destroy)
+                app_log("restart_ui: launching replacement and scheduling app.destroy")
+                btn_app_update.configure(text="Перезапуск…")
+                _flash_sticky(f"Готово{ver_tag} — перезапуск…", SUCCESS)
+                _launch_exe_replacement(tmp_pkg, sys.executable)
+
+                def _do_destroy():
+                    app_log("Executing app.destroy()")
+                    app.destroy()
+
+                app.after(650, _do_destroy)
 
             app.after(0, restart_ui)
 
         except Exception as e:
+            app_log(f"Update worker failed: {type(e).__name__}: {e}")
             try:
-                if os.path.exists(tmp_exe):
-                    os.remove(tmp_exe)
+                if os.path.exists(tmp_pkg):
+                    os.remove(tmp_pkg)
             except Exception:
                 pass
 
             def err_ui():
+                _set_update_only_mode(True)
                 show_update_button(remote_ver)
-                flash(f"Ошибка обновления: {e}", DANGER_TEXT)
+                _flash_sticky("Ошибка обновления. Проверьте интернет и повторите", DANGER_TEXT)
 
             app.after(0, err_ui)
         finally:
@@ -498,11 +837,14 @@ def write_worker():
 
 
 def request_close():
+    if _block_if_update_required():
+        return
     with _writes_lock:
         rem = _pending_writes
     if rem > 0:
         flash(f"Подождите, идёт запись в таблицу (осталось: {rem})…", DODO)
         return
+    app_log("request_close -> app.destroy()")
     app.destroy()
 
 
@@ -651,13 +993,17 @@ def init_backend():
             return
         _init_busy = True
 
+    t0 = time.perf_counter()
+    app_log("init_backend started")
     try:
         if not os.path.exists(KEY_FILE):
+            app_log(f"KEY_FILE missing: {KEY_FILE}")
             app.after(0, lambda: flash(
                 f"Не найден ключ {os.path.basename(KEY_FILE)} рядом с программой", DANGER_TEXT))
             return
 
         _init_session(force_fresh=False)
+        app_log(f"Session initialized in {(time.perf_counter()-t0)*1000:.0f} ms")
 
         try:
             load_all(cleanup=True)
@@ -671,23 +1017,25 @@ def init_backend():
                 raise
 
         _ready.set()
+        app_log(f"Backend ready in {(time.perf_counter()-t0)*1000:.0f} ms")
 
         def done():
             refresh_date()
             refresh_names()
             update_counters()
-            flash("Готово к работе", SUCCESS)
+            if not _pending_update and not _update_lock_active:
+                flash("Готово к работе", SUCCESS)
 
         app.after(0, done)
 
-        # Тихо прогреваем метаданные таблицы, «Журнал» и проверяем обновления в фоне
+        # Тихо прогреваем метаданные таблицы и «Журнал»
         try:
             get_ws("Журнал")
         except Exception:
             pass
-        check_for_updates_background()
 
     except Exception as e:
+        app_log(f"init_backend failed after {(time.perf_counter()-t0)*1000:.0f} ms: {type(e).__name__}: {e}")
         app.after(0, lambda err=e: flash(f"Нет связи с таблицей: {err}", DANGER_TEXT))
     finally:
         with _init_lock:
@@ -841,6 +1189,8 @@ def load_all(cleanup=False, only_dynamic=False):
 
 
 def reload_async(after_ok=None):
+    if _block_if_update_required():
+        return
     if not _ready.is_set():
         flash("Переподключаюсь к таблице…", BLUE)
         threading.Thread(target=init_backend, daemon=True).start()
@@ -870,7 +1220,7 @@ def reload_async(after_ok=None):
 
             app.after(0, done)
         except Exception as e:
-            app.after(0, lambda err=e: flash(f"Ошибка обновления: {e}", DANGER_TEXT))
+            app.after(0, lambda err=e: flash(f"Ошибка обновления: {err}", DANGER_TEXT))
 
     threading.Thread(target=job, daemon=True).start()
 
@@ -928,6 +1278,8 @@ _flash_job = [None]
 
 
 def flash(text, color=TEXT, reset_result=False):
+    if _pending_update or _update_lock_active or _app_update_busy:
+        return
     if _flash_job[0] is not None:
         try:
             app.after_cancel(_flash_job[0])
@@ -937,6 +1289,9 @@ def flash(text, color=TEXT, reset_result=False):
     status_label.configure(text=text, text_color=color)
     if text:
         def clear():
+            if _pending_update or _update_lock_active or _app_update_busy:
+                _flash_job[0] = None
+                return
             status_label.configure(text="")
             if reset_result and result_label.cget("text") == "Промокод отменён":
                 result_label.configure(text="—", font=F_CODE, text_color=MUTED)
@@ -1081,11 +1436,14 @@ def clear_result(keep_issued_person=False):
         except Exception:
             pass
         _flash_job[0] = None
-    status_label.configure(text="", text_color=TEXT)
+    if not (_pending_update or _update_lock_active or _app_update_busy):
+        status_label.configure(text="", text_color=TEXT)
 
 
 def on_category_switch(_=None):
     global _last_issued_person
+    if _block_if_update_required():
+        return
     _last_issued_person = None
     refresh_names()
     clear_result()
@@ -1119,6 +1477,8 @@ def hide_quick_undo():
 
 def quick_undo():
     global pending_issue
+    if _block_if_update_required():
+        return
     if pending_issue is None:
         return
     jrow, code = pending_issue["jrow"], pending_issue["code"]
@@ -1132,6 +1492,8 @@ def quick_undo():
 
 def on_person_changed(choice=None):
     global _last_issued_person
+    if _block_if_update_required():
+        return
     raw_choice = choice if choice is not None else combo.get()
     cleaned = clean_person_name(raw_choice)
     if cleaned in _disabled_people:
@@ -1151,14 +1513,16 @@ def on_person_changed(choice=None):
 def _unlock_issue_btn():
     global _issue_busy
     _issue_busy = False
-    try:
-        btn_issue.configure(state="normal", text="Выдать промокод")
-    except tk.TclError:
-        pass
+    _sync_issue_button_state()
 
 
 def issue_code():
     global pending_issue, _issue_busy, _last_issued_person
+    if _block_if_update_required():
+        return
+    if not _update_check_done.is_set():
+        flash("Проверяю наличие обновлений, подождите…", BLUE)
+        return
     if _issue_busy:
         return
     if not _ready.is_set() or api_session is None:
@@ -1183,11 +1547,11 @@ def issue_code():
 
     def check_and_prepare():
         try:
-            load_all(cleanup=True, only_dynamic=True)
+            load_all(cleanup=False, only_dynamic=True)
         except Exception as e:
             def err_ui():
                 _unlock_issue_btn()
-                flash(f"Не удалось проверить таблицу: {e}", DANGER_TEXT)
+                flash("Не удалось проверить таблицу. Проверьте интернет и повторите", DANGER_TEXT)
             app.after(0, err_ui)
             return
 
@@ -1283,6 +1647,8 @@ def issue_code():
 
 def return_code(jrow, code):
     global pending_issue, _last_issued_person
+    if _block_if_update_required():
+        return
     code_str = str(code).strip()
 
     if result_label.cget("text").strip() == code_str:
@@ -1316,7 +1682,17 @@ def return_code(jrow, code):
 
     def task():
         try:
-            get_ws("Журнал").delete_rows(jrow)
+            # Перед удалением сверяем, что в этой строке действительно наш код
+            col_d = _api_batch_get(["Журнал!D:D"]).get("valueRanges", [{}])[0].get("values", [])
+            real_row = None
+            if jrow - 1 < len(col_d) and col_d[jrow - 1] and str(col_d[jrow - 1][0]).strip() == code_str:
+                real_row = jrow
+            else:
+                for idx, rv in enumerate(col_d):
+                    if rv and str(rv[0]).strip() == code_str:
+                        real_row = idx + 1
+            if real_row is not None:
+                get_ws("Журнал").delete_rows(real_row)
             target_row = code_row
             if target_row is None:
                 resp = _api_batch_get(["Коды!A:A"])
@@ -1396,6 +1772,8 @@ def raise_dialog(win, w, h):
 
 def show_history():
     global history_win, history_box
+    if _block_if_update_required():
+        return
 
     if history_alive():
         rebuild_history_list()
@@ -1430,6 +1808,8 @@ def show_history():
 
 
 def show_memo():
+    if _block_if_update_required():
+        return
     win = ctk.CTkToplevel(app)
     win.title("Памятка менеджеру")
     win.configure(fg_color=BG)
@@ -1457,6 +1837,7 @@ def show_memo():
 
 
 # ---------- ГЛАВНОЕ ОКНО ----------
+app_log(f"App starting: frozen={getattr(sys, 'frozen', False)}, executable={sys.executable!r}, BASE_DIR={BASE_DIR!r}, app_log={_APP_LOG_PATH!r}")
 ctk.set_appearance_mode("light")
 app = ctk.CTk()
 app.title("DODO IS • Обеды")
@@ -1732,8 +2113,9 @@ combo.pack(fill="x", padx=16, pady=(0, 16))
 # Синяя pill-кнопка, как «Открыть смену» в DODO IS
 btn_issue = ctk.CTkButton(
     work_card,
-    text="Выдать промокод",
+    text="Проверяю обнову…" if getattr(sys, "frozen", False) and UPDATE_MANIFEST_URL.strip() else "Выдать промокод",
     command=issue_code,
+    state="disabled" if getattr(sys, "frozen", False) and UPDATE_MANIFEST_URL.strip() else "normal",
     height=44,
     corner_radius=22,
     fg_color=BLUE,
@@ -1755,7 +2137,7 @@ result_label = ctk.CTkLabel(promo_card, text="—", font=F_CODE, text_color=MUTE
 result_label.pack(pady=(2, 4))
 
 status_label = ctk.CTkLabel(promo_card, text="Подключаюсь к таблице…",
-                            font=F_SMALL, text_color=MUTED)
+                            font=F_SMALL, text_color=MUTED, wraplength=360)
 status_label.pack(pady=(0, 12))
 
 quick_undo_btn = ctk.CTkButton(
@@ -1778,7 +2160,7 @@ actions_row = ctk.CTkFrame(main_frame, fg_color="transparent")
 actions_row.pack(fill="x", padx=18, pady=(0, 6))
 actions_row.grid_columnconfigure((0, 1), weight=1)
 
-ctk.CTkButton(
+btn_history = ctk.CTkButton(
     actions_row,
     text="История выдач",
     command=show_history,
@@ -1790,9 +2172,10 @@ ctk.CTkButton(
     border_width=1,
     border_color=BORDER,
     text_color=TEXT,
-).grid(row=0, column=0, sticky="ew", padx=(0, 5))
+)
+btn_history.grid(row=0, column=0, sticky="ew", padx=(0, 5))
 
-ctk.CTkButton(
+btn_reload = ctk.CTkButton(
     actions_row,
     text="Обновить данные",
     command=lambda: reload_async(),
@@ -1804,7 +2187,8 @@ ctk.CTkButton(
     border_width=1,
     border_color=BORDER,
     text_color=TEXT,
-).grid(row=0, column=1, sticky="ew", padx=(5, 0))
+)
+btn_reload.grid(row=0, column=1, sticky="ew", padx=(5, 0))
 
 # Появляется только когда на GitHub/в манифесте есть сборка новее текущей
 btn_app_update = ctk.CTkButton(
@@ -1822,7 +2206,7 @@ btn_app_update = ctk.CTkButton(
 )
 
 # Синяя ссылка, как «Скачать сервис уведомлений»
-ctk.CTkButton(
+btn_memo = ctk.CTkButton(
     main_frame,
     text="Памятка менеджеру",
     command=show_memo,
@@ -1832,7 +2216,8 @@ ctk.CTkButton(
     fg_color="transparent",
     hover_color=INPUT_HV,
     text_color=BLUE,
-).pack(pady=(0, 4))
+)
+btn_memo.pack(pady=(0, 4))
 
 # 6. Подвал
 ctk.CTkLabel(
@@ -1858,6 +2243,8 @@ def hide_tooltip_now():
 
 
 def show_tooltip():
+    if _block_if_update_required():
+        return
     if tooltip_job[0]:
         app.after_cancel(tooltip_job[0])
         tooltip_job[0] = None
@@ -1886,10 +2273,21 @@ app.bind("<B1-Motion>", do_move)
 app.bind("<Unmap>", on_unmap)
 app.bind("<" + "Map>", on_map)
 
+
+def _kickoff_background_services():
+    app_log("Kickoff background services: update check + watcher + backend")
+    threading.Thread(
+        target=lambda: (check_for_updates_background(), start_update_watcher()),
+        daemon=True,
+    ).start()
+    threading.Thread(target=init_backend, daemon=True).start()
+
+
 enable_taskbar()
 app.after(60_000, _tick_date)
+app.after(50, _kickoff_background_services)
 threading.Thread(target=write_worker, daemon=True).start()
 threading.Thread(target=hotkey_watcher, daemon=True).start()
-threading.Thread(target=init_backend, daemon=True).start()
 
+app_log("Entering mainloop")
 app.mainloop()
