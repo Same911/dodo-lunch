@@ -4,6 +4,7 @@ import sys
 import json
 import time
 import queue
+import base64
 import ctypes
 import hashlib
 import subprocess
@@ -17,7 +18,7 @@ from google.auth.transport.requests import AuthorizedSession, Request
 from google.oauth2 import service_account
 from google.oauth2.credentials import Credentials
 
-APP_VERSION = "Сборка v40"
+APP_VERSION = "Сборка v41"
 print(APP_VERSION)
 
 BASE_DIR = (os.path.dirname(sys.executable)
@@ -243,6 +244,8 @@ INFO_MEMO = """ПАМЯТКА ДЛЯ УПРАВЛЯЮЩИХ
 ВАЖНО: отменяйте только коды, которые ещё не использовали.
 Отмена освобождает код в таблице, но использованный
 промокод уже не вернуть.
+Папку с программой держите названной латиницей (например,
+dodo или DodoLunch) — так автообновление работает надёжнее.
 
 ЧАСТЫЕ ПРОБЛЕМЫ
 
@@ -530,8 +533,6 @@ def _launch_exe_replacement(package_path, target_exe_path):
     unpack_dir = os.path.join(temp_root, "DodoLunch_unpack")
     lock_path = _update_lock_path_for_dir(app_dir)
     log_path = os.path.join(app_dir, "dodo_lunch_update.log")
-    bat_path = os.path.join(temp_root, "dodo_lunch_update.bat")
-    ps_path = os.path.join(temp_root, "dodo_lunch_copy.ps1")
     pid = os.getpid()
 
     try:
@@ -541,143 +542,107 @@ def _launch_exe_replacement(package_path, target_exe_path):
     except Exception as e:
         app_log(f"Failed to create update lock: {e}")
 
-    app_log(f"Preparing replacement: pkg={package_path}, target={target_exe_path}, app_dir={app_dir}, bat={bat_path}, ps={ps_path}")
+    def _ps_quote(s):
+        return "'" + str(s).replace("'", "''") + "'"
 
-    ps_lines = [
-        "$ErrorActionPreference = 'Stop'",
-        f"$src = '{unpack_dir}'",
-        f"$dst = '{app_dir}'",
-        f"$targetName = '{target_name}'",
-        f"$targetStem = '{target_stem}'",
-        f"$oldPid = {pid}",
-        "",
-        "Write-Output ('[PS] Killing oldPid=' + $oldPid + ' and procs=' + $targetStem)",
-        "for ($i = 0; $i -lt 50; $i++) {",
-        "    Stop-Process -Id $oldPid -Force -ErrorAction SilentlyContinue",
-        "    $procs = Get-Process -Name $targetStem -ErrorAction SilentlyContinue",
-        "    if (-not $procs) { break }",
-        "    $procs | ForEach-Object { Write-Output ('[PS] Stopping proc PID=' + $_.Id + ' Path=' + $_.Path); Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }",
-        "    Start-Sleep -Milliseconds 120",
-        "}",
-        "$rem = Get-Process -Name $targetStem -ErrorAction SilentlyContinue",
-        "if ($rem) { Write-Output ('[PS] WARNING remaining procs count=' + @($rem).Count) } else { Write-Output '[PS] All old procs stopped' }",
-        "Start-Sleep -Milliseconds 150",
-        "",
-        "if (Test-Path (Join-Path $src 'DodoLunch\\DodoLunch.exe')) {",
-        "    $src = Join-Path $src 'DodoLunch'",
-        "}",
-        "Write-Output ('[PS] Source dir=' + $src + ' -> Dest dir=' + $dst)",
-        "",
-        "$srcExe = Join-Path $src $targetName",
-        "$srcInternal = Join-Path $src '_internal'",
-        "if (-not (Test-Path $srcExe)) {",
-        "    throw 'Unpacked exe not found'",
-        "}",
-        "$sInfo = Get-Item -LiteralPath $srcExe",
-        "Write-Output ('[PS] SRC_EXE: ' + $sInfo.FullName + ' | ' + $sInfo.LastWriteTime + ' | ' + $sInfo.Length)",
-        "",
-        "$dstInternal = Join-Path $dst '_internal'",
-        "if (Test-Path $srcInternal) {",
-        "    if (-not (Test-Path $dstInternal)) {",
-        "        New-Item -ItemType Directory -Path $dstInternal -Force | Out-Null",
-        "    }",
-        "    Get-ChildItem -LiteralPath $srcInternal -Force | ForEach-Object {",
-        "        if ($_.Name -ne 'service_key.json' -and $_.Name -ne 'token_cache.json' -and $_.Name -ne 'config.json') {",
-        "            Copy-Item -LiteralPath $_.FullName -Destination $dstInternal -Recurse -Force -ErrorAction Stop",
-        "        }",
-        "    }",
-        "    Write-Output '[PS] _internal copied'",
-        "}",
-        "",
-        "Get-ChildItem -LiteralPath $src -Force | ForEach-Object {",
-        "    if ($_.Name -ne '_internal' -and $_.Name -ne $targetName -and $_.Name -ne 'service_key.json' -and $_.Name -ne 'token_cache.json' -and $_.Name -ne 'config.json') {",
-        "        Copy-Item -LiteralPath $_.FullName -Destination $dst -Recurse -Force -ErrorAction Stop",
-        "    }",
-        "}",
-        "Write-Output '[PS] Root extra files copied'",
-        "",
-        "$dstExe = Join-Path $dst $targetName",
-        "$stageExe = Join-Path $dst ($targetName + '.new')",
-        "Copy-Item -LiteralPath $srcExe -Destination $stageExe -Force -ErrorAction Stop",
-        "Move-Item -LiteralPath $stageExe -Destination $dstExe -Force -ErrorAction Stop",
-        "$info = Get-Item -LiteralPath $dstExe",
-        "Write-Output ('UPDATED_EXE: ' + $info.FullName + ' | ' + $info.LastWriteTime + ' | ' + $info.Length)",
-    ]
+    ps_script = f"""
+$ErrorActionPreference = 'Stop'
+$pkgPath = {_ps_quote(package_path)}
+$unpackDir = {_ps_quote(unpack_dir)}
+$dst = {_ps_quote(app_dir)}
+$lockPath = {_ps_quote(lock_path)}
+$logPath = {_ps_quote(log_path)}
+$targetName = {_ps_quote(target_name)}
+$targetStem = {_ps_quote(target_stem)}
+$oldPid = {pid}
 
-    bat_lines = [
-        "@echo off",
-        "chcp 65001 >nul",
-        "setlocal EnableExtensions",
-        f'set "APP_DIR={app_dir}"',
-        f'set "TARGET_NAME={target_name}"',
-        f'set "PKG_PATH={package_path}"',
-        f'set "UNPACK_DIR={unpack_dir}"',
-        f'set "LOCK_FILE={lock_path}"',
-        f'set "PS_SCRIPT={ps_path}"',
-        f'set "LOG_FILE={log_path}"',
-        f'set "OLD_PID={pid}"',
-        'echo [%date% %time%] Start update PID=%OLD_PID% > "%LOG_FILE%"',
-        'if not exist "%PKG_PATH%" (',
-        '    echo [%date% %time%] ERROR: Package missing >> "%LOG_FILE%"',
-        '    goto cleanup',
-        ')',
-        'powershell -NoProfile -ExecutionPolicy Bypass -Command "for($i=0;$i -lt 40;$i++){ if(-not (Get-Process -Id %OLD_PID% -ErrorAction SilentlyContinue)){ break }; Start-Sleep -Milliseconds 120 }" >> "%LOG_FILE%" 2>&1',
-        'taskkill /PID %OLD_PID% /F >nul 2>&1',
-        'taskkill /IM "%TARGET_NAME%" /F >nul 2>&1',
-        'echo [%date% %time%] OLD_PID=%OLD_PID% ready for replacement >> "%LOG_FILE%"',
-        'if exist "%UNPACK_DIR%" rmdir /s /q "%UNPACK_DIR%" >nul 2>&1',
-        'mkdir "%UNPACK_DIR%" >nul 2>&1',
-        'echo [%date% %time%] Expanding archive %PKG_PATH% >> "%LOG_FILE%"',
-        'powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference=\'Stop\'; Expand-Archive -LiteralPath \'%PKG_PATH%\' -DestinationPath \'%UNPACK_DIR%\' -Force" >> "%LOG_FILE%" 2>&1',
-        'if errorlevel 1 (',
-        '    echo [%date% %time%] ERROR: Expand-Archive failed >> "%LOG_FILE%"',
-        '    goto cleanup',
-        ')',
-        'set /a COPY_TRIES=0',
-        ':try_copy',
-        'echo [%date% %time%] Running PS copy attempt #%COPY_TRIES% >> "%LOG_FILE%"',
-        'powershell -NoProfile -ExecutionPolicy Bypass -File "%PS_SCRIPT%" >> "%LOG_FILE%" 2>&1',
-        'if errorlevel 1 (',
-        '    set /a COPY_TRIES+=1',
-        '    echo [%date% %time%] Retry copy #%COPY_TRIES% failed >> "%LOG_FILE%"',
-        '    if %COPY_TRIES% GEQ 40 (',
-        '        echo [%date% %time%] ERROR: Copy files failed after retries >> "%LOG_FILE%"',
-        '        goto cleanup',
-        '    )',
-        '    taskkill /IM "%TARGET_NAME%" /F >nul 2>&1',
-        '    ping -n 1 127.0.0.1 >nul',
-        '    goto try_copy',
-        ')',
-        'if exist "%LOCK_FILE%" del /f /q "%LOCK_FILE%" >nul 2>&1',
-        'echo [%date% %time%] Auto-launching updated %APP_DIR%\\%TARGET_NAME% >> "%LOG_FILE%"',
-        'start "" /D "%APP_DIR%" "%APP_DIR%\\%TARGET_NAME%"',
-        'echo [%date% %time%] Update finished and auto-restarted >> "%LOG_FILE%"',
-        'goto finish',
-        ':cleanup',
-        'if exist "%LOCK_FILE%" del /f /q "%LOCK_FILE%" >nul 2>&1',
-        'if exist "%APP_DIR%\\%TARGET_NAME%" start "" /D "%APP_DIR%" "%APP_DIR%\\%TARGET_NAME%"',
-        ':finish',
-        'if exist "%UNPACK_DIR%" rmdir /s /q "%UNPACK_DIR%" >nul 2>&1',
-        'if exist "%PKG_PATH%" del /f /q "%PKG_PATH%" >nul 2>&1',
-        'if exist "%PS_SCRIPT%" del /f /q "%PS_SCRIPT%" >nul 2>&1',
-        'del /f /q "%~f0" >nul 2>&1',
-        'endlocal',
-    ]
+function Write-Log([string]$msg) {{
+    $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff'
+    Add-Content -Path $logPath -Value "[$ts] $msg" -Encoding UTF8 -ErrorAction SilentlyContinue
+}}
 
-    with open(ps_path, "w", encoding="utf-8") as f:
-        f.write("\r\n".join(ps_lines))
+try {{
+    Write-Log "Start update oldPid=$oldPid dst=$dst"
 
-    with open(bat_path, "w", encoding="utf-8") as f:
-        f.write("\r\n".join(bat_lines))
+    for ($i = 0; $i -lt 50; $i++) {{
+        Stop-Process -Id $oldPid -Force -ErrorAction SilentlyContinue
+        $procs = Get-Process -Name $targetStem -ErrorAction SilentlyContinue
+        if (-not $procs) {{ break }}
+        $procs | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 120
+    }}
 
+    if (Test-Path -LiteralPath $unpackDir) {{
+        Remove-Item -LiteralPath $unpackDir -Recurse -Force -ErrorAction SilentlyContinue
+    }}
+    New-Item -ItemType Directory -Path $unpackDir -Force | Out-Null
+
+    Expand-Archive -LiteralPath $pkgPath -DestinationPath $unpackDir -Force
+    Write-Log "Archive expanded to $unpackDir"
+
+    $src = $unpackDir
+    if (Test-Path -LiteralPath (Join-Path $unpackDir 'DodoLunch\\DodoLunch.exe')) {{
+        $src = Join-Path $unpackDir 'DodoLunch'
+    }}
+
+    $srcExe = Join-Path $src $targetName
+    if (-not (Test-Path -LiteralPath $srcExe)) {{
+        throw "Unpacked exe not found at $srcExe"
+    }}
+
+    $srcInternal = Join-Path $src '_internal'
+    $dstInternal = Join-Path $dst '_internal'
+    if (Test-Path -LiteralPath $srcInternal) {{
+        if (-not (Test-Path -LiteralPath $dstInternal)) {{
+            New-Item -ItemType Directory -Path $dstInternal -Force | Out-Null
+        }}
+        Get-ChildItem -LiteralPath $srcInternal -Force | ForEach-Object {{
+            if ($_.Name -notin @('service_key.json', 'token_cache.json', 'config.json')) {{
+                Copy-Item -LiteralPath $_.FullName -Destination $dstInternal -Recurse -Force
+            }}
+        }}
+    }}
+
+    Get-ChildItem -LiteralPath $src -Force | ForEach-Object {{
+        if ($_.Name -notin @('_internal', $targetName, 'service_key.json', 'token_cache.json', 'config.json')) {{
+            Copy-Item -LiteralPath $_.FullName -Destination $dst -Recurse -Force
+        }}
+    }}
+
+    $dstExe = Join-Path $dst $targetName
+    $stageExe = Join-Path $dst ($targetName + '.new')
+    Copy-Item -LiteralPath $srcExe -Destination $stageExe -Force
+    Move-Item -LiteralPath $stageExe -Destination $dstExe -Force
+    Write-Log "Replaced $dstExe successfully"
+}} catch {{
+    Write-Log "ERROR: $($_.Exception.Message)"
+}} finally {{
+    if (Test-Path -LiteralPath $lockPath) {{
+        Remove-Item -LiteralPath $lockPath -Force -ErrorAction SilentlyContinue
+    }}
+    $finalExe = Join-Path $dst $targetName
+    if (Test-Path -LiteralPath $finalExe) {{
+        Write-Log "Starting $finalExe"
+        Start-Process -FilePath $finalExe -WorkingDirectory $dst
+    }}
+    if (Test-Path -LiteralPath $unpackDir) {{
+        Remove-Item -LiteralPath $unpackDir -Recurse -Force -ErrorAction SilentlyContinue
+    }}
+    if (Test-Path -LiteralPath $pkgPath) {{
+        Remove-Item -LiteralPath $pkgPath -Force -ErrorAction SilentlyContinue
+    }}
+}}
+"""
+
+    encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     proc = subprocess.Popen(
-        ["cmd.exe", "/c", bat_path],
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
         cwd=app_dir,
         creationflags=creationflags,
         close_fds=True,
     )
-    app_log(f"Spawned updater cmd PID={proc.pid}")
+    app_log(f"Spawned PowerShell updater PID={proc.pid}")
 
 
 def _download_archive_once(exe_url, tmp_pkg, remote_ver):
